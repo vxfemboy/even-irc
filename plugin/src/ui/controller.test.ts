@@ -254,4 +254,118 @@ describe('GlassesUIController', () => {
     expect(bridge.rebuildPageContainer.mock.calls.length).toBeGreaterThan(rebuildsBefore);
     expect(maxConcurrentBridgeCalls).toBe(1);
   });
+
+  it('checks createStartUpPageContainer and rebuildPageContainer return codes before marking rendered state', async () => {
+    const bridge = makeBridge();
+    bridge.createStartUpPageContainer.mockResolvedValueOnce(1); // non-zero failure
+    const irc = new SojuClient();
+    irc.store.ensureBuffer('#even');
+    const voice = new VoiceController({
+      audioControl: vi.fn().mockResolvedValue(true),
+      transcribe: vi.fn().mockResolvedValue('hi'),
+      onSend: vi.fn(),
+      onState: vi.fn(),
+      getMode: () => 'confirm',
+    });
+
+    const ui = new GlassesUIController(bridge as never, irc, voice, vi.fn());
+    await ui.init();
+    expect(bridge.createStartUpPageContainer).toHaveBeenCalledTimes(1);
+    expect(bridge.rebuildPageContainer).toHaveBeenCalledTimes(0);
+
+    // Next render retries createStartUpPageContainer because initialized remained false
+    await ui.render();
+    expect(bridge.createStartUpPageContainer).toHaveBeenCalledTimes(2);
+
+    // Now test rebuildPageContainer failure preserves ability to retry same signature
+    bridge.rebuildPageContainer.mockResolvedValueOnce(false);
+    await ui.handleEvent({ listEvent: { currentSelectItemIndex: 0, eventType: OsEventTypeList.CLICK_EVENT } } as never);
+    expect(bridge.rebuildPageContainer).toHaveBeenCalledTimes(1);
+
+    await ui.render();
+    expect(bridge.rebuildPageContainer).toHaveBeenCalledTimes(2);
+  });
+
+  it('serializes runBridgeOp with renders and cancels active voice on exit events and mic toggle', async () => {
+    let activeBridgeCalls = 0;
+    let maxConcurrent = 0;
+    const bridge = makeBridge();
+    bridge.textContainerUpgrade.mockImplementation(async () => {
+      activeBridgeCalls++;
+      maxConcurrent = Math.max(maxConcurrent, activeBridgeCalls);
+      await Promise.resolve();
+      activeBridgeCalls--;
+      return true;
+    });
+    const audioControl = vi.fn().mockImplementation(async () => {
+      activeBridgeCalls++;
+      maxConcurrent = Math.max(maxConcurrent, activeBridgeCalls);
+      await Promise.resolve();
+      activeBridgeCalls--;
+      return true;
+    });
+
+    const irc = new SojuClient();
+    irc.store.ensureBuffer('#even');
+    let uiRef: GlassesUIController | null = null;
+    const voice = new VoiceController({
+      audioControl: (isOpen) => uiRef!.runBridgeOp(() => audioControl(isOpen)),
+      transcribe: vi.fn().mockResolvedValue('hi'),
+      onSend: vi.fn(),
+      onState: vi.fn(),
+      getMode: () => 'confirm',
+    });
+    const onToggleMic = vi.fn();
+    uiRef = new GlassesUIController(bridge as never, irc, voice, onToggleMic);
+    await uiRef.init();
+    await uiRef.handleEvent({ listEvent: { currentSelectItemIndex: 0, eventType: OsEventTypeList.CLICK_EVENT } } as never);
+
+    // Interleave textContainerUpgrade and runBridgeOp(audioControl)
+    irc.store.addMessage('#even', { id: 'm1', sender: 'bob', text: 'hi', time: '2026-01-01T00:00:00Z' }, 'me', null);
+    await Promise.all([
+      uiRef.render(),
+      uiRef.handleEvent({ sysEvent: { eventType: OsEventTypeList.LONG_PRESS_EVENT } } as never),
+    ]);
+    expect(maxConcurrent).toBe(1);
+    expect(voice.state.kind).toBe('recording');
+
+    // MENU_TOGGLE_MIC cancels active recording before toggling
+    await uiRef.handleEvent({ menuItemClickEvent: { itemID: 3 } } as never);
+    expect(voice.state.kind).toBe('idle');
+    expect(onToggleMic).toHaveBeenCalledTimes(1);
+    expect(audioControl).toHaveBeenLastCalledWith(false);
+
+    // Exit events (FOREGROUND_EXIT_EVENT, ABNORMAL_EXIT_EVENT, SYSTEM_EXIT_EVENT) cancel active recording
+    for (const exitEvt of [
+      OsEventTypeList.FOREGROUND_EXIT_EVENT,
+      OsEventTypeList.ABNORMAL_EXIT_EVENT,
+      OsEventTypeList.SYSTEM_EXIT_EVENT,
+    ]) {
+      await uiRef.handleEvent({ sysEvent: { eventType: OsEventTypeList.LONG_PRESS_EVENT } } as never);
+      expect(voice.state.kind).toBe('recording');
+      await uiRef.handleEvent({ sysEvent: { eventType: exitEvt } } as never);
+      expect(voice.state.kind).toBe('idle');
+      expect(audioControl).toHaveBeenLastCalledWith(false);
+    }
+  });
+
+  it('surfaces irc.lastError in glasses header', async () => {
+    const bridge = makeBridge();
+    const irc = new SojuClient(() => {
+      throw new Error('no ws');
+    });
+    irc.connect({ wsUrl: 'wss://x/ws', username: 'bad user', password: 'pw', nick: 'bad user' });
+    const voice = new VoiceController({
+      audioControl: vi.fn().mockResolvedValue(true),
+      transcribe: vi.fn(),
+      onSend: vi.fn(),
+      onState: vi.fn(),
+      getMode: () => 'confirm',
+    });
+
+    const ui = new GlassesUIController(bridge as never, irc, voice, vi.fn());
+    await ui.init();
+    const payload = bridge.createStartUpPageContainer.mock.calls[0][0];
+    expect(payload.textObject[0].content).toContain('error:');
+  });
 });

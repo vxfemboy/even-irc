@@ -189,17 +189,24 @@ func TestHTTPAPIEdgeCases(t *testing.T) {
 	}
 	irc.verifyErr = nil
 
-	// Valid pair with token + query param auth + widget 30s cache
+	// Valid pair ignores unauthenticated client-supplied pairToken + query param auth + widget 30s cache
 	pReq := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(`{"pairToken":"tok-1","sojuWsUrl":"wss://x/ws","username":"alice","password":"pw","pinnedChannels":["#even"]}`))
 	pRec := httptest.NewRecorder()
 	h.ServeHTTP(pRec, pReq)
 	if pRec.Code != http.StatusOK {
 		t.Fatalf("pair failed: %d %s", pRec.Code, pRec.Body.String())
 	}
+	var edgePair struct {
+		PairToken string `json:"pairToken"`
+	}
+	_ = json.Unmarshal(pRec.Body.Bytes(), &edgePair)
+	if edgePair.PairToken == "" || edgePair.PairToken == "tok-1" {
+		t.Fatalf("expected fresh server-generated pairToken, got %q", edgePair.PairToken)
+	}
 
 	// Two widget requests should hit cache on second call
 	for i := 0; i < 2; i++ {
-		wReq := httptest.NewRequest(http.MethodGet, "/api/widget?token=tok-1", nil)
+		wReq := httptest.NewRequest(http.MethodGet, "/api/widget?token="+edgePair.PairToken, nil)
 		wRec := httptest.NewRecorder()
 		h.ServeHTTP(wRec, wReq)
 		if wRec.Code != http.StatusOK {
@@ -212,7 +219,7 @@ func TestHTTPAPIEdgeCases(t *testing.T) {
 
 	// Oversized STT payload -> 413
 	bigReq := httptest.NewRequest(http.MethodPost, "/api/stt", bytes.NewReader(make([]byte, stt.MaxAudioBytes+1)))
-	bigReq.Header.Set("Authorization", "Bearer tok-1")
+	bigReq.Header.Set("Authorization", "Bearer "+edgePair.PairToken)
 	bigRec := httptest.NewRecorder()
 	h.ServeHTTP(bigRec, bigReq)
 	if bigRec.Code != http.StatusRequestEntityTooLarge {
@@ -239,15 +246,22 @@ func TestIRCContextDeadlinesAndNotifySerialization(t *testing.T) {
 	}
 	h := NewServer(st, irc, &fakeSTT{text: "ok"}, "*")
 
-	pReq := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(`{"pairToken":"tok-c","sojuWsUrl":"wss://x/ws","username":"alice","password":"pw","nick":"alice","pinnedChannels":["#even"]}`))
+	pReq := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(`{"sojuWsUrl":"wss://x/ws","username":"alice","password":"pw","nick":"alice","pinnedChannels":["#even"]}`))
 	pRec := httptest.NewRecorder()
 	h.ServeHTTP(pRec, pReq)
 	if pRec.Code != http.StatusOK {
 		t.Fatalf("pair failed: %d", pRec.Code)
 	}
+	var concPair struct {
+		PairToken string `json:"pairToken"`
+	}
+	_ = json.Unmarshal(pRec.Body.Bytes(), &concPair)
+	if concPair.PairToken == "" {
+		t.Fatal("missing pairToken")
+	}
 
 	// Widget call (also exercises deadline)
-	wReq := httptest.NewRequest(http.MethodGet, "/api/widget?token=tok-c", nil)
+	wReq := httptest.NewRequest(http.MethodGet, "/api/widget?token="+concPair.PairToken, nil)
 	wRec := httptest.NewRecorder()
 	h.ServeHTTP(wRec, wReq)
 	if wRec.Code != http.StatusOK {
@@ -262,7 +276,7 @@ func TestIRCContextDeadlinesAndNotifySerialization(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			nReq := httptest.NewRequest(http.MethodPost, "/api/notify?token=tok-c", nil)
+			nReq := httptest.NewRequest(http.MethodPost, "/api/notify?token="+concPair.PairToken, nil)
 			nRec := httptest.NewRecorder()
 			h.ServeHTTP(nRec, nReq)
 			if nRec.Code != http.StatusOK {
@@ -331,5 +345,237 @@ func TestNotifyCursorPersistErrorReturns500(t *testing.T) {
 	h.ServeHTTP(nRec, nReq)
 	if nRec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 when UpdateNotifyCursor fails, got %d: %s", nRec.Code, nRec.Body.String())
+	}
+}
+
+func TestPairSecurityRecipientDedupAndCursorPreservation(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "pairsec.db"), bytes.Repeat([]byte{5}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	tMsg := time.Now().UTC().Truncate(time.Millisecond)
+	irc := &fakeIRC{snap: &ircclient.Snapshot{
+		Buffers:  []ircclient.BufferSummary{{Name: "#even", Unread: 1}},
+		Messages: []ircclient.ChatMessage{{MsgID: "m-keep", Target: "#even", Sender: "bob", Text: "hi alice", Time: tMsg}},
+	}}
+	h := NewServer(st, irc, &fakeSTT{}, "*")
+
+	// 1. Initial pair
+	req1 := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(`{"sojuWsUrl":"wss://x/ws","username":"alice","password":"pw","nick":"alice","pinnedChannels":["#even"],"recipientId":"recip-dup"}`))
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("pair 1 failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 struct {
+		PairToken string `json:"pairToken"`
+	}
+	_ = json.Unmarshal(rec1.Body.Bytes(), &resp1)
+
+	// Populate widget cache + advance notify cursor
+	wReq := httptest.NewRequest(http.MethodGet, "/api/widget", nil)
+	wReq.Header.Set("X-EvenHub-Recipient-Id", "recip-dup")
+	wRec := httptest.NewRecorder()
+	h.ServeHTTP(wRec, wReq)
+	if wRec.Code != http.StatusOK {
+		t.Fatalf("widget 1 failed: %d", wRec.Code)
+	}
+	nReq := httptest.NewRequest(http.MethodPost, "/api/notify", nil)
+	nReq.Header.Set("Authorization", "Bearer "+resp1.PairToken)
+	nRec := httptest.NewRecorder()
+	h.ServeHTTP(nRec, nReq)
+	if nRec.Code != http.StatusOK || !bytes.Contains(nRec.Body.Bytes(), []byte("m-keep")) {
+		t.Fatalf("notify 1 unexpected: %d %s", nRec.Code, nRec.Body.String())
+	}
+
+	// 2. Unauthenticated overwrite attempt with existing pairToken must NOT overwrite existing row
+	reqHijack := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(`{"pairToken":"`+resp1.PairToken+`","sojuWsUrl":"wss://evil/ws","username":"mallory","password":"pw"}`))
+	recHijack := httptest.NewRecorder()
+	h.ServeHTTP(recHijack, reqHijack)
+	if recHijack.Code != http.StatusOK {
+		t.Fatalf("hijack attempt status: %d", recHijack.Code)
+	}
+	var respHijack struct {
+		PairToken string `json:"pairToken"`
+	}
+	_ = json.Unmarshal(recHijack.Body.Bytes(), &respHijack)
+	if respHijack.PairToken == resp1.PairToken || respHijack.PairToken == "" {
+		t.Fatalf("unauthenticated caller reused existing pairToken %q", resp1.PairToken)
+	}
+	orig, err := st.GetByToken(resp1.PairToken)
+	if err != nil || orig.Username != "alice" {
+		t.Fatalf("original pairing overwritten: %+v err=%v", orig, err)
+	}
+
+	// 3. Authenticated update with matching Bearer + pairToken updates in place and preserves cursor
+	reqAuthUpd := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(`{"pairToken":"`+resp1.PairToken+`","recipientId":"recip-dup","sojuWsUrl":"wss://x/ws","username":"alice","password":"pw2","pinnedChannels":["#ops"]}`))
+	reqAuthUpd.Header.Set("Authorization", "Bearer "+resp1.PairToken)
+	recAuthUpd := httptest.NewRecorder()
+	h.ServeHTTP(recAuthUpd, reqAuthUpd)
+	if recAuthUpd.Code != http.StatusOK {
+		t.Fatalf("auth update failed: %d %s", recAuthUpd.Code, recAuthUpd.Body.String())
+	}
+	var respAuthUpd struct {
+		PairToken string `json:"pairToken"`
+	}
+	_ = json.Unmarshal(recAuthUpd.Body.Bytes(), &respAuthUpd)
+	if respAuthUpd.PairToken != resp1.PairToken {
+		t.Fatalf("authenticated update rotated token: got %q, want %q", respAuthUpd.PairToken, resp1.PairToken)
+	}
+	afterAuthUpd, err := st.GetByToken(resp1.PairToken)
+	if err != nil || len(afterAuthUpd.NotifiedMsgIDs) != 1 || afterAuthUpd.NotifiedMsgIDs[0] != "m-keep" || !afterAuthUpd.LastNotifiedAt.Equal(tMsg) {
+		t.Fatalf("cursor not preserved on auth update: %+v", afterAuthUpd)
+	}
+
+	// 4. Re-pair with same recipientId + same user without pairToken preserves cursor, cleans up old row, and invalidates widgetCache
+	irc.snap = &ircclient.Snapshot{
+		Buffers:  []ircclient.BufferSummary{{Name: "#ops", Unread: 2, LastMessage: "<bob> new"}},
+		Messages: []ircclient.ChatMessage{{MsgID: "m-keep", Target: "#ops", Sender: "bob", Text: "hi alice", Time: tMsg}},
+	}
+	reqRePair := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(`{"recipientId":"recip-dup","sojuWsUrl":"wss://x/ws","username":"alice","password":"pw3","pinnedChannels":["#ops"]}`))
+	recRePair := httptest.NewRecorder()
+	h.ServeHTTP(recRePair, reqRePair)
+	if recRePair.Code != http.StatusOK {
+		t.Fatalf("re-pair failed: %d", recRePair.Code)
+	}
+	var respRePair struct {
+		PairToken string `json:"pairToken"`
+	}
+	_ = json.Unmarshal(recRePair.Body.Bytes(), &respRePair)
+	if respRePair.PairToken == "" || respRePair.PairToken == resp1.PairToken {
+		t.Fatalf("expected new pairToken on re-pair without Bearer, got %q", respRePair.PairToken)
+	}
+	if _, err := st.GetByToken(resp1.PairToken); err != store.ErrNotFound {
+		t.Fatalf("expected old row for recip-dup removed, got err=%v", err)
+	}
+	byRecip, err := st.GetByRecipientID("recip-dup")
+	if err != nil || byRecip.PairToken != respRePair.PairToken {
+		t.Fatalf("GetByRecipientID returned stale row: %+v err=%v", byRecip, err)
+	}
+	if len(byRecip.NotifiedMsgIDs) != 1 || byRecip.NotifiedMsgIDs[0] != "m-keep" {
+		t.Fatalf("expected cursor preserved for same user re-pair: %+v", byRecip)
+	}
+	// Widget via X-EvenHub-Recipient-Id must serve fresh #ops snapshot, not stale #even cache
+	wRec2 := httptest.NewRecorder()
+	h.ServeHTTP(wRec2, wReq)
+	if wRec2.Code != http.StatusOK || !bytes.Contains(wRec2.Body.Bytes(), []byte("#ops")) {
+		t.Fatalf("expected refreshed widget payload for #ops, got %d %s", wRec2.Code, wRec2.Body.String())
+	}
+
+	// 5. Re-pair with same recipientId + DIFFERENT user resets cursor
+	reqDiff := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(`{"recipientId":"recip-dup","sojuWsUrl":"wss://x/ws","username":"carol","password":"pw4","pinnedChannels":["#ops"]}`))
+	recDiff := httptest.NewRecorder()
+	h.ServeHTTP(recDiff, reqDiff)
+	if recDiff.Code != http.StatusOK {
+		t.Fatalf("diff-user re-pair failed: %d", recDiff.Code)
+	}
+	byRecipDiff, err := st.GetByRecipientID("recip-dup")
+	if err != nil || byRecipDiff.Username != "carol" || len(byRecipDiff.NotifiedMsgIDs) != 0 {
+		t.Fatalf("expected reset cursor for different user, got %+v err=%v", byRecipDiff, err)
+	}
+}
+
+func TestPairRejectsIRCInjectionPayloads(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "inj.db"), bytes.Repeat([]byte{6}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	h := NewServer(st, &fakeIRC{}, &fakeSTT{}, "*")
+
+	badBodies := []string{
+		`{"sojuWsUrl":"http://x/ws","username":"alice","password":"pw"}`,
+		`{"sojuWsUrl":"wss://x/ws\r\n","username":"alice","password":"pw"}`,
+		`{"sojuWsUrl":"wss://x/ws","username":"alice\r\nQUIT","password":"pw"}`,
+		`{"sojuWsUrl":"wss://x/ws","username":"alice bob","password":"pw"}`,
+		`{"sojuWsUrl":"wss://x/ws","username":"alice","password":"pw","nick":"alice\nbad"}`,
+		`{"sojuWsUrl":"wss://x/ws","username":"alice","password":"pw\u0000bad"}`,
+		`{"sojuWsUrl":"wss://x/ws","username":"alice","password":"pw","pinnedChannels":["#even\r\nQUIT"]}`,
+		`{"sojuWsUrl":"wss://x/ws","username":"alice","password":"pw","pinnedChannels":["#even #bad"]}`,
+		`{"sojuWsUrl":"wss://x/ws","username":"alice","password":"pw","recipientId":"r1\n"}`,
+	}
+	for i, body := range badBodies {
+		req := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("case %d (%s): expected 400, got %d (%s)", i, body, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestNotifyPersistsDedupWhenTimeTagsMissingOrOlder(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "notime.db"), bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cursorAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	if err := st.UpsertPairing(store.Pairing{
+		PairToken:      "tok-notime",
+		SojuWsURL:      "wss://x/ws",
+		Username:       "alice",
+		Password:       "pw",
+		Nick:           "alice",
+		LastNotifiedAt: cursorAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case A: zero Time (missing time tag) -> items returned once, dedup persisted, timestamp preserved
+	irc := &fakeIRC{
+		snap: &ircclient.Snapshot{
+			Messages: []ircclient.ChatMessage{{MsgID: "m-notime", Target: "#even", Sender: "bob", Text: "hey alice"}},
+		},
+	}
+	h := NewServer(st, irc, &fakeSTT{}, "*")
+
+	nReq1 := httptest.NewRequest(http.MethodPost, "/api/notify?token=tok-notime", nil)
+	nRec1 := httptest.NewRecorder()
+	h.ServeHTTP(nRec1, nReq1)
+	if nRec1.Code != http.StatusOK || !bytes.Contains(nRec1.Body.Bytes(), []byte("m-notime")) {
+		t.Fatalf("expected notification on first poll: %d %s", nRec1.Code, nRec1.Body.String())
+	}
+
+	pAfter1, err := st.GetByToken("tok-notime")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pAfter1.LastNotifiedAt.Equal(cursorAt) || len(pAfter1.NotifiedMsgIDs) != 1 || pAfter1.NotifiedMsgIDs[0] != "m-notime" {
+		t.Fatalf("unexpected cursor after zero-time notify: %+v", pAfter1)
+	}
+
+	// Second poll must deduplicate and emit 0 notifications
+	nReq2 := httptest.NewRequest(http.MethodPost, "/api/notify?token=tok-notime", nil)
+	nRec2 := httptest.NewRecorder()
+	h.ServeHTTP(nRec2, nReq2)
+	var body2 struct {
+		Notifications []notify.Item `json:"notifications"`
+	}
+	_ = json.Unmarshal(nRec2.Body.Bytes(), &body2)
+	if len(body2.Notifications) != 0 {
+		t.Fatalf("expected 0 notifications on second poll, got %+v", body2.Notifications)
+	}
+
+	// Case B: older timestamp than LastNotifiedAt must NOT move LastNotifiedAt backwards
+	olderTime := cursorAt.Add(-10 * time.Minute)
+	irc.snap = &ircclient.Snapshot{
+		Messages: []ircclient.ChatMessage{{MsgID: "m-older", Target: "#even", Sender: "carol", Text: "alice look", Time: olderTime}},
+	}
+	nReq3 := httptest.NewRequest(http.MethodPost, "/api/notify?token=tok-notime", nil)
+	nRec3 := httptest.NewRecorder()
+	h.ServeHTTP(nRec3, nReq3)
+	if nRec3.Code != http.StatusOK || !bytes.Contains(nRec3.Body.Bytes(), []byte("m-older")) {
+		t.Fatalf("expected m-older notification: %d %s", nRec3.Code, nRec3.Body.String())
+	}
+	pAfter3, err := st.GetByToken("tok-notime")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pAfter3.LastNotifiedAt.Equal(cursorAt) {
+		t.Fatalf("expected LastNotifiedAt to remain %v (not rewind to %v), got %v", cursorAt, olderTime, pAfter3.LastNotifiedAt)
 	}
 }

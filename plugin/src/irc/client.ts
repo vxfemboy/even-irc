@@ -10,6 +10,31 @@ export interface SojuConfig {
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
+export function hasIrcControlChars(value: string): boolean {
+  return /[\r\n\0]/.test(value);
+}
+
+export function isValidIrcToken(value: string): boolean {
+  return value.length > 0 && !/[\r\n\0\s]/.test(value) && !value.startsWith(':');
+}
+
+export function sanitizeIrcText(value: string): string {
+  return value.replace(/[\r\n\0]+/g, ' ');
+}
+
+function selectSupportedCaps(advertised: Set<string>): string[] {
+  const req: string[] = [];
+  if (advertised.has('sasl')) req.push('sasl');
+  if (advertised.has('chathistory')) req.push('chathistory');
+  else if (advertised.has('draft/chathistory')) req.push('draft/chathistory');
+  if (advertised.has('server-time')) req.push('server-time');
+  if (advertised.has('message-tags')) req.push('message-tags');
+  if (advertised.has('echo-message')) req.push('echo-message');
+  if (advertised.has('read-marker')) req.push('read-marker');
+  else if (advertised.has('draft/read-marker')) req.push('draft/read-marker');
+  return req;
+}
+
 function encodeBase64Utf8(input: string): string {
   const bytes = new TextEncoder().encode(input);
   let binary = '';
@@ -25,8 +50,11 @@ export class SojuClient {
   private cfg: SojuConfig | null = null;
   private listeners = new Set<() => void>();
   private _status: ConnectionStatus = 'disconnected';
+  private _lastError: string | null = null;
   private activeTarget: string | null = null;
   private batches = new Map<string, { target: string; entries: ChatEntry[] }>();
+  private advertisedCaps = new Set<string>();
+  private ackedCaps = new Set<string>();
   private reconnectDelay = 1000;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedManually = false;
@@ -35,6 +63,10 @@ export class SojuClient {
 
   get status(): ConnectionStatus {
     return this._status;
+  }
+
+  get lastError(): string | null {
+    return this._lastError;
   }
 
   setActiveTarget(target: string | null): void {
@@ -56,6 +88,18 @@ export class SojuClient {
 
   connect(cfg: SojuConfig): void {
     this.disconnect();
+    const nick = cfg.nick || cfg.username;
+    if (
+      hasIrcControlChars(cfg.wsUrl) ||
+      !isValidIrcToken(cfg.username) ||
+      !isValidIrcToken(nick) ||
+      hasIrcControlChars(cfg.password)
+    ) {
+      this._lastError = 'Invalid IRC username, nick, or URL';
+      this._status = 'disconnected';
+      this.emit();
+      return;
+    }
     this.cfg = cfg;
     this.closedManually = false;
     this.reconnectDelay = 1000;
@@ -65,6 +109,8 @@ export class SojuClient {
   private openSocket(nextStatus: ConnectionStatus): void {
     if (!this.cfg) return;
     this.batches.clear();
+    this.advertisedCaps.clear();
+    this.ackedCaps.clear();
     this._status = nextStatus;
     this.emit();
     const ws = this.createWS(this.cfg.wsUrl);
@@ -102,7 +148,8 @@ export class SojuClient {
     };
   }
 
-  disconnect(): void {
+  private failFatal(message: string): void {
+    this._lastError = message;
     this.closedManually = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -115,25 +162,51 @@ export class SojuClient {
     this.emit();
   }
 
-  private sendRaw(line: string): void {
-    if (this.ws && this.ws.readyState === 1) {
-      this.ws.send(line + '\r\n');
+  disconnect(): void {
+    this._lastError = null;
+    this.closedManually = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
+    const oldWs = this.ws;
+    this.ws = null;
+    oldWs?.close();
+    this._status = 'disconnected';
+    this.emit();
   }
 
-  sendPrivmsg(target: string, text: string): void {
-    this.sendRaw(`PRIVMSG ${target} :${text}`);
+  private sendRaw(line: string): boolean {
+    if (hasIrcControlChars(line)) return false;
+    if (this.ws && this.ws.readyState === 1) {
+      this.ws.send(line + '\r\n');
+      return true;
+    }
+    return false;
+  }
+
+  sendPrivmsg(target: string, text: string): boolean {
+    if (this._status !== 'connected') return false;
+    if (!isValidIrcToken(target)) return false;
+    const cleanText = sanitizeIrcText(text);
+    if (!cleanText.trim()) return false;
+    return this.sendRaw(`PRIVMSG ${target} :${cleanText}`);
   }
 
   requestLatestHistory(target: string, limit = 25): void {
-    this.sendRaw(`CHATHISTORY LATEST ${target} * ${limit}`);
+    if (!isValidIrcToken(target)) return;
+    const safeLimit = Math.max(1, Math.floor(limit));
+    this.sendRaw(`CHATHISTORY LATEST ${target} * ${safeLimit}`);
   }
 
   requestOlderHistory(target: string, beforeTime: string, limit = 25): void {
-    this.sendRaw(`CHATHISTORY BEFORE ${target} timestamp=${beforeTime} ${limit}`);
+    if (!isValidIrcToken(target) || !isValidIrcToken(beforeTime)) return;
+    const safeLimit = Math.max(1, Math.floor(limit));
+    this.sendRaw(`CHATHISTORY BEFORE ${target} timestamp=${beforeTime} ${safeLimit}`);
   }
 
   markRead(target: string): void {
+    if (!isValidIrcToken(target)) return;
     this.store.markRead(target);
     this.sendRaw(`MARKREAD ${target} timestamp=${new Date().toISOString()}`);
     this.emit();
@@ -144,15 +217,44 @@ export class SojuClient {
     const selfNick = this.cfg?.nick || this.cfg?.username || '';
     switch (m.command) {
       case 'PING':
-        if (m.params[0]) this.sendRaw(`PONG :${m.params[0]}`);
+        if (m.params[0]) this.sendRaw(`PONG :${m.params[0].replace(/[\r\n\0]+/g, '')}`);
         break;
-      case 'CAP':
-        if (m.params[1] === 'LS' && m.params[2] !== '*') {
-          this.sendRaw('CAP REQ :sasl chathistory server-time message-tags echo-message read-marker soju.im/bouncer-networks');
-        } else if (m.params[1] === 'ACK') {
-          this.sendRaw('AUTHENTICATE PLAIN');
+      case 'CAP': {
+        const sub = (m.params[1] || '').toUpperCase();
+        if (sub === 'LS') {
+          const isMultiline = m.params[2] === '*';
+          const capStr = isMultiline ? m.params[3] || '' : m.params[2] || '';
+          for (const tok of capStr.split(/\s+/)) {
+            if (!tok) continue;
+            const eq = tok.indexOf('=');
+            const name = eq === -1 ? tok : tok.slice(0, eq);
+            if (name) this.advertisedCaps.add(name);
+          }
+          if (isMultiline) break;
+          const reqCaps = selectSupportedCaps(this.advertisedCaps);
+          if (reqCaps.length > 0) {
+            this.sendRaw(`CAP REQ :${reqCaps.join(' ')}`);
+          } else {
+            this.sendRaw('CAP END');
+          }
+        } else if (sub === 'ACK') {
+          const isMultiline = m.params[2] === '*';
+          const ackStr = isMultiline ? m.params[3] || '' : m.params[2] || '';
+          for (const tok of ackStr.split(/\s+/)) {
+            if (tok) this.ackedCaps.add(tok);
+          }
+          if (isMultiline) break;
+          if (this.ackedCaps.has('sasl')) {
+            this.sendRaw('AUTHENTICATE PLAIN');
+          } else {
+            this.sendRaw('CAP END');
+          }
+        } else if (sub === 'NAK') {
+          const rejected = (m.params[2] || '').trim();
+          this.failFatal(rejected ? `CAP rejected: ${rejected}` : 'CAP negotiation failed');
         }
         break;
+      }
       case 'AUTHENTICATE':
         if (m.params[0] === '+' && this.cfg) {
           const payload = encodeBase64Utf8(`\0${this.cfg.username}\0${this.cfg.password}`);
@@ -162,7 +264,16 @@ export class SojuClient {
       case '903':
         this.sendRaw('CAP END');
         break;
+      case '902':
+      case '904':
+      case '905':
+      case '464': {
+        const reason = m.params[m.params.length - 1] || 'Authentication failed';
+        this.failFatal(`${reason} (${m.command})`);
+        break;
+      }
       case '001':
+        this._lastError = null;
         this._status = 'connected';
         this.reconnectDelay = 1000;
         if (this.activeTarget) this.requestLatestHistory(this.activeTarget);

@@ -49,6 +49,11 @@ func Open(dbPath string, encKey []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	const schema = `
 	CREATE TABLE IF NOT EXISTS pairings (
 		pair_token TEXT PRIMARY KEY,
@@ -93,23 +98,71 @@ func (s *Store) decrypt(ciphertext []byte) (string, error) {
 }
 
 func (s *Store) UpsertPairing(p Pairing) error {
+	_, err := s.UpsertPairingClean(p)
+	return err
+}
+
+// UpsertPairingClean stores or updates p and removes any prior rows sharing a non-empty recipient_id, returning their removed pair tokens.
+func (s *Store) UpsertPairingClean(p Pairing) ([]string, error) {
 	encPass, err := s.encrypt(p.Password)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	pinnedJSON, err := json.Marshal(p.PinnedChannels)
-	if err != nil {
-		return err
+	pinned := p.PinnedChannels
+	if pinned == nil {
+		pinned = []string{}
 	}
-	idsJSON, err := json.Marshal(p.NotifiedMsgIDs)
+	pinnedJSON, err := json.Marshal(pinned)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	ids := p.NotifiedMsgIDs
+	if ids == nil {
+		ids = []string{}
+	}
+	idsJSON, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
 	}
 	lastAt := p.LastNotifiedAt.UTC()
 	if lastAt.IsZero() {
 		lastAt = time.Now().UTC()
 	}
-	_, err = s.db.Exec(`
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var removedTokens []string
+	if p.RecipientID != "" {
+		rows, err := tx.Query(`SELECT pair_token FROM pairings WHERE recipient_id = ? AND pair_token != ?`, p.RecipientID, p.PairToken)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var tok string
+			if err := rows.Scan(&tok); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			removedTokens = append(removedTokens, tok)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+
+		if len(removedTokens) > 0 {
+			if _, err := tx.Exec(`DELETE FROM pairings WHERE recipient_id = ? AND pair_token != ?`, p.RecipientID, p.PairToken); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	_, err = tx.Exec(`
 		INSERT INTO pairings (
 			pair_token, recipient_id, soju_ws_url, username, password_enc,
 			nick, pinned_channels_json, last_notified_at, notified_msg_ids_json
@@ -125,7 +178,13 @@ func (s *Store) UpsertPairing(p Pairing) error {
 			notified_msg_ids_json = excluded.notified_msg_ids_json
 	`, p.PairToken, p.RecipientID, p.SojuWsURL, p.Username, encPass,
 		p.Nick, string(pinnedJSON), lastAt.Format(time.RFC3339Nano), string(idsJSON))
-	return err
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return removedTokens, nil
 }
 
 func (s *Store) scanPairing(row *sql.Row) (*Pairing, error) {

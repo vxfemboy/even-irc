@@ -12,7 +12,7 @@ export type VoiceState =
 export interface VoiceDeps {
   audioControl: (isOpen: boolean) => Promise<boolean>;
   transcribe: (pcm: Uint8Array) => Promise<string>;
-  onSend: (target: string, text: string) => void;
+  onSend: (target: string, text: string) => boolean | void;
   onState: (state: VoiceState) => void;
   getMode: () => VoiceSendMode;
 }
@@ -88,8 +88,10 @@ export class VoiceController {
         return;
       }
       if (this.deps.getMode() === 'instant') {
-        this.deps.onSend(target, text);
-        this.setState({ kind: 'notice', message: 'Sent' });
+        const sent = this.deps.onSend(target, text) !== false;
+        this.setState(
+          sent ? { kind: 'notice', message: 'Sent' } : { kind: 'notice', message: 'Offline · Not sent' },
+        );
       } else {
         this.setState({ kind: 'confirming', transcript: text, target });
       }
@@ -102,12 +104,28 @@ export class VoiceController {
   confirmSend(): void {
     if (this._state.kind !== 'confirming') return;
     const { target, transcript } = this._state;
-    this.deps.onSend(target, transcript);
-    this.setState({ kind: 'idle' });
+    const sent = this.deps.onSend(target, transcript) !== false;
+    this.setState(sent ? { kind: 'idle' } : { kind: 'notice', message: 'Offline · Not sent' });
   }
 
   cancelConfirm(): void {
     ++this.sessionId;
     this.setState({ kind: 'idle' });
+  }
+
+  async cancelActive(): Promise<void> {
+    if (this._state.kind !== 'recording' && this._state.kind !== 'transcribing') return;
+    const wasRecording = this._state.kind === 'recording';
+    ++this.sessionId;
+    this.chunks = [];
+    this.totalBytes = 0;
+    this.setState({ kind: 'idle' });
+    if (wasRecording) {
+      try {
+        await this.deps.audioControl(false);
+      } catch {
+        // ensure cleanup completes even if host already closed mic
+      }
+    }
   }
 }

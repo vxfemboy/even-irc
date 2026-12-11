@@ -42,7 +42,9 @@ describe('SojuClient', () => {
     ws.emit(':soju CAP * LS * :sasl chathistory');
     expect(ws.sent.some((s) => s.startsWith('CAP REQ'))).toBe(false);
     ws.emit(':soju CAP * LS :server-time message-tags echo-message read-marker soju.im/bouncer-networks');
-    expect(ws.sent.some((s) => s.includes('CAP REQ :sasl chathistory server-time message-tags echo-message read-marker soju.im/bouncer-networks'))).toBe(true);
+    const reqLine = ws.sent.find((s) => s.startsWith('CAP REQ'));
+    expect(reqLine?.trim()).toBe('CAP REQ :sasl chathistory server-time message-tags echo-message read-marker');
+    expect(reqLine).not.toContain('soju.im/bouncer-networks');
 
     ws.emit(':soju CAP * ACK :sasl chathistory server-time message-tags echo-message read-marker');
     expect(ws.sent.some((s) => s.trim() === 'AUTHENTICATE PLAIN')).toBe(true);
@@ -145,5 +147,89 @@ describe('SojuClient', () => {
     second.onopen?.();
     second.emit(':soju 001 alice :Welcome');
     expect(client.status).toBe('connected');
+  });
+
+  it('negotiates draft capabilities and CAP=value tokens without requesting bouncer-networks', () => {
+    FakeWS.instances = [];
+    const client = new SojuClient((url) => new FakeWS(url) as unknown as WebSocket);
+    client.connect({ wsUrl: 'wss://irc.example.com/ws', username: 'alice', password: 'pw', nick: 'alice' });
+    const ws = FakeWS.instances[0];
+    ws.onopen?.();
+    ws.emit(':soju CAP * LS * :multi-prefix sasl=PLAIN,EXTERNAL draft/chathistory');
+    ws.emit(':soju CAP * LS :server-time draft/read-marker soju.im/bouncer-networks');
+    const reqLine = ws.sent.find((s) => s.startsWith('CAP REQ'));
+    expect(reqLine?.trim()).toBe('CAP REQ :sasl draft/chathistory server-time draft/read-marker');
+  });
+
+  it('treats CAP NAK and SASL/auth failure numerics (902, 904, 905, 464) as terminal errors without reconnecting', () => {
+    vi.useFakeTimers();
+    for (const errLine of [
+      ':soju CAP * NAK :sasl',
+      ':soju 902 alice :Nick locked',
+      ':soju 904 alice :SASL authentication failed',
+      ':soju 905 alice :SASL message too long',
+      ':soju 464 alice :Password incorrect',
+    ]) {
+      FakeWS.instances = [];
+      const client = new SojuClient((url) => new FakeWS(url) as unknown as WebSocket);
+      const onChange = vi.fn();
+      client.onStateChange(onChange);
+      client.connect({ wsUrl: 'wss://irc.example.com/ws', username: 'alice', password: 'pw', nick: 'alice' });
+      const ws = FakeWS.instances[0];
+      ws.onopen?.();
+      ws.emit(errLine);
+
+      expect(client.status).toBe('disconnected');
+      expect(client.lastError).toBeTruthy();
+      expect(onChange).toHaveBeenCalled();
+
+      vi.advanceTimersByTime(60000);
+      expect(FakeWS.instances.length).toBe(1);
+    }
+  });
+
+  it('validates targets/nicks against IRC injection and returns boolean from sendPrivmsg', () => {
+    FakeWS.instances = [];
+    const client = new SojuClient((url) => new FakeWS(url) as unknown as WebSocket);
+
+    // Offline sendPrivmsg returns false
+    expect(client.sendPrivmsg('#even', 'offline msg')).toBe(false);
+
+    // Invalid connect credentials do not open a WebSocket
+    client.connect({ wsUrl: 'wss://irc.example.com/ws', username: 'bad user', password: 'pw', nick: 'alice' });
+    expect(FakeWS.instances.length).toBe(0);
+    expect(client.status).toBe('disconnected');
+    expect(client.lastError).toBeTruthy();
+
+    // Valid connect
+    client.connect({ wsUrl: 'wss://irc.example.com/ws', username: 'alice', password: 'pw', nick: 'alice' });
+    const ws = FakeWS.instances[0];
+    ws.onopen?.();
+    // Before 001 (still connecting), sendPrivmsg returns false
+    expect(client.sendPrivmsg('#even', 'too early')).toBe(false);
+
+    ws.emit(':soju 001 alice :Welcome');
+    expect(client.status).toBe('connected');
+
+    // CRLF in Whisper transcript is stripped to space on single line
+    expect(client.sendPrivmsg('#even', 'hello\r\nQUIT :pwned')).toBe(true);
+    expect(ws.sent.at(-1)?.trim()).toBe('PRIVMSG #even :hello QUIT :pwned');
+
+    // Invalid targets are rejected
+    expect(client.sendPrivmsg('#even\r\nQUIT', 'hi')).toBe(false);
+    expect(client.sendPrivmsg('#even #other', 'hi')).toBe(false);
+    expect(client.sendPrivmsg(':colon', 'hi')).toBe(false);
+    expect(client.sendPrivmsg('#even', '\r\n')).toBe(false);
+
+    // Invalid history/markread targets are ignored
+    const sentCount = ws.sent.length;
+    client.requestLatestHistory('#bad target');
+    client.requestOlderHistory('#even', 'bad time');
+    client.markRead('#bad\ntarget');
+    expect(ws.sent.length).toBe(sentCount);
+
+    // Closed socket returns false
+    ws.readyState = 3;
+    expect(client.sendPrivmsg('#even', 'socket closed')).toBe(false);
   });
 });

@@ -7,9 +7,82 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gorilla/websocket"
 )
+
+func hasControlBytes(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
+func sanitizeSingleLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// IsValidToken reports whether s is a single non-empty IRC parameter token without control chars, whitespace, or a leading ':'.
+func IsValidToken(s string) bool {
+	if s == "" || strings.HasPrefix(s, ":") {
+		return false
+	}
+	for _, r := range s {
+		if r == 0 || r == '\r' || r == '\n' || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateConnArgs(wsURL, username, password, nick string) (string, error) {
+	if wsURL == "" || hasControlBytes(wsURL) {
+		return "", errors.New("invalid WebSocket URL")
+	}
+	if !IsValidToken(username) {
+		return "", errors.New("invalid IRC username")
+	}
+	if nick == "" {
+		nick = username
+	}
+	if !IsValidToken(nick) {
+		return "", errors.New("invalid IRC nick")
+	}
+	if hasControlBytes(password) {
+		return "", errors.New("invalid IRC password")
+	}
+	return nick, nil
+}
+
+func selectSupportedCaps(advertised map[string]bool) []string {
+	var req []string
+	if advertised["sasl"] {
+		req = append(req, "sasl")
+	}
+	if advertised["chathistory"] {
+		req = append(req, "chathistory")
+	} else if advertised["draft/chathistory"] {
+		req = append(req, "draft/chathistory")
+	}
+	if advertised["server-time"] {
+		req = append(req, "server-time")
+	}
+	if advertised["message-tags"] {
+		req = append(req, "message-tags")
+	}
+	if advertised["echo-message"] {
+		req = append(req, "echo-message")
+	}
+	if advertised["read-marker"] {
+		req = append(req, "read-marker")
+	} else if advertised["draft/read-marker"] {
+		req = append(req, "draft/read-marker")
+	}
+	return req
+}
 
 type ChatMessage struct {
 	MsgID  string
@@ -39,9 +112,12 @@ type Client interface {
 type WSClient struct{}
 
 func (c *WSClient) connectAndAuth(ctx context.Context, wsURL, username, password, nick string) (*websocket.Conn, error) {
-	if nick == "" {
-		nick = username
+	validNick, err := validateConnArgs(wsURL, username, password, nick)
+	if err != nil {
+		return nil, err
 	}
+	nick = validNick
+
 	dialer := websocket.Dialer{Subprotocols: []string{"text.ircv3.net"}}
 	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
@@ -67,6 +143,8 @@ func (c *WSClient) connectAndAuth(ctx context.Context, wsURL, username, password
 		return nil, err
 	}
 
+	advertisedCaps := map[string]bool{}
+	ackedCaps := map[string]bool{}
 	saslPayload := base64.StdEncoding.EncodeToString([]byte("\x00" + username + "\x00" + password))
 	for {
 		_, data, err := conn.ReadMessage()
@@ -83,17 +161,63 @@ func (c *WSClient) connectAndAuth(ctx context.Context, wsURL, username, password
 			switch m.Command {
 			case "PING":
 				if len(m.Params) > 0 {
-					_ = send("PONG :" + m.Params[0])
+					_ = send("PONG :" + sanitizeSingleLine(m.Params[0]))
 				}
 			case "CAP":
-				if len(m.Params) >= 2 && m.Params[1] == "LS" {
-					if len(m.Params) >= 3 && m.Params[2] == "*" {
+				if len(m.Params) < 2 {
+					continue
+				}
+				sub := strings.ToUpper(m.Params[1])
+				switch sub {
+				case "LS":
+					isMultiline := len(m.Params) >= 3 && m.Params[2] == "*"
+					capList := ""
+					if isMultiline {
+						if len(m.Params) >= 4 {
+							capList = m.Params[3]
+						}
+					} else if len(m.Params) >= 3 {
+						capList = m.Params[2]
+					}
+					for _, tok := range strings.Fields(capList) {
+						name, _, _ := strings.Cut(tok, "=")
+						if name != "" {
+							advertisedCaps[name] = true
+						}
+					}
+					if isMultiline {
 						continue
 					}
-					_ = send("CAP REQ :sasl chathistory server-time message-tags")
-				} else if len(m.Params) >= 2 && m.Params[1] == "ACK" {
+					if !advertisedCaps["sasl"] {
+						conn.Close()
+						return nil, errors.New("soju server does not advertise SASL")
+					}
+					reqCaps := selectSupportedCaps(advertisedCaps)
+					_ = send("CAP REQ :" + strings.Join(reqCaps, " "))
+				case "ACK":
+					isMultiline := len(m.Params) >= 3 && m.Params[2] == "*"
+					capList := ""
+					if isMultiline {
+						if len(m.Params) >= 4 {
+							capList = m.Params[3]
+						}
+					} else if len(m.Params) >= 3 {
+						capList = m.Params[2]
+					}
+					for _, tok := range strings.Fields(capList) {
+						if tok != "" {
+							ackedCaps[tok] = true
+						}
+					}
+					if isMultiline {
+						continue
+					}
+					if !ackedCaps["sasl"] {
+						conn.Close()
+						return nil, errors.New("soju rejected SASL capability")
+					}
 					_ = send("AUTHENTICATE PLAIN")
-				} else if len(m.Params) >= 2 && m.Params[1] == "NAK" {
+				case "NAK":
 					conn.Close()
 					return nil, errors.New("soju CAP negotiation failed")
 				}
@@ -122,7 +246,70 @@ func (c *WSClient) VerifyLogin(ctx context.Context, wsURL, username, password, n
 	return conn.Close()
 }
 
+func discoverTargets(conn *websocket.Conn) ([]string, error) {
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("CHATHISTORY TARGETS * * 10\r\n")); err != nil {
+		return nil, err
+	}
+	var batchID string
+	var discovered []string
+	seen := map[string]bool{}
+	done := false
+	for !done {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return nil, err
+		}
+		for _, raw := range strings.Split(string(data), "\n") {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			m := ParseLine(raw)
+			switch m.Command {
+			case "PING":
+				if len(m.Params) > 0 {
+					_ = conn.WriteMessage(websocket.TextMessage, []byte("PONG :"+sanitizeSingleLine(m.Params[0])+"\r\n"))
+				}
+			case "BATCH":
+				if len(m.Params) > 0 && strings.HasPrefix(m.Params[0], "+") {
+					batchID = m.Params[0][1:]
+				} else if len(m.Params) > 0 && strings.HasPrefix(m.Params[0], "-") && batchID != "" && m.Params[0][1:] == batchID {
+					done = true
+				}
+			case "CHATHISTORY":
+				if len(m.Params) >= 2 && strings.EqualFold(m.Params[0], "TARGET") {
+					if batchID == "" || m.Tags["batch"] == batchID {
+						tgt := strings.TrimSpace(m.Params[1])
+						if IsValidToken(tgt) && !seen[tgt] {
+							seen[tgt] = true
+							discovered = append(discovered, tgt)
+						}
+					}
+				}
+			case "FAIL", "421":
+				done = true
+			}
+		}
+	}
+	return discovered, nil
+}
+
 func (c *WSClient) FetchSnapshot(ctx context.Context, wsURL, username, password, nick string, targets []string, since time.Time) (*Snapshot, error) {
+	var cleanTargets []string
+	for _, rawTarget := range targets {
+		if hasControlBytes(rawTarget) {
+			return nil, errors.New("invalid IRC target")
+		}
+		target := strings.TrimSpace(rawTarget)
+		if target == "" {
+			continue
+		}
+		if !IsValidToken(target) {
+			return nil, fmt.Errorf("invalid IRC target: %q", target)
+		}
+		cleanTargets = append(cleanTargets, target)
+	}
+
 	conn, err := c.connectAndAuth(ctx, wsURL, username, password, nick)
 	if err != nil {
 		return nil, err
@@ -133,12 +320,16 @@ func (c *WSClient) FetchSnapshot(ctx context.Context, wsURL, username, password,
 		nick = username
 	}
 
-	snap := &Snapshot{}
-	for _, target := range targets {
-		target = strings.TrimSpace(target)
-		if target == "" {
-			continue
+	if len(cleanTargets) == 0 {
+		discovered, err := discoverTargets(conn)
+		if err != nil {
+			return nil, err
 		}
+		cleanTargets = discovered
+	}
+
+	snap := &Snapshot{}
+	for _, target := range cleanTargets {
 		var cmd string
 		if since.IsZero() {
 			cmd = fmt.Sprintf("CHATHISTORY LATEST %s * 5\r\n", target)
@@ -166,7 +357,7 @@ func (c *WSClient) FetchSnapshot(ctx context.Context, wsURL, username, password,
 				switch m.Command {
 				case "PING":
 					if len(m.Params) > 0 {
-						_ = conn.WriteMessage(websocket.TextMessage, []byte("PONG :"+m.Params[0]+"\r\n"))
+						_ = conn.WriteMessage(websocket.TextMessage, []byte("PONG :"+sanitizeSingleLine(m.Params[0])+"\r\n"))
 					}
 				case "BATCH":
 					if len(m.Params) > 0 && strings.HasPrefix(m.Params[0], "+") {
@@ -190,7 +381,7 @@ func (c *WSClient) FetchSnapshot(ctx context.Context, wsURL, username, password,
 						targetMsgs = append(targetMsgs, cm)
 						snap.Messages = append(snap.Messages, cm)
 					}
-				case "FAIL":
+				case "FAIL", "421":
 					done = true
 				}
 			}

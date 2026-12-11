@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { concatPcmChunks, MAX_RECORDING_BYTES, MIN_RECORDING_BYTES, uploadPcmToSTT } from './wav';
 
 describe('concatPcmChunks', () => {
@@ -17,6 +17,11 @@ describe('concatPcmChunks', () => {
 });
 
 describe('uploadPcmToSTT', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
   it('uploads PCM bytes to companion /api/stt and trims returned text', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -57,5 +62,22 @@ describe('uploadPcmToSTT', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('aborts uploadPcmToSTT after 15s timeout', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted', 'AbortError'));
+        });
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = uploadPcmToSTT('http://localhost:8787', 'tok-123', new Uint8Array([1, 2]));
+    const assertion = expect(pending).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await assertion;
   });
 });

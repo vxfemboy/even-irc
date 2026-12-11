@@ -225,4 +225,81 @@ describe('VoiceController', () => {
     expect(onSend).not.toHaveBeenCalled();
     expect(vc.state.kind).toBe('idle');
   });
+
+  it('surfaces Offline · Not sent notice when onSend returns false in instant and confirm modes', async () => {
+    const onSend = vi.fn().mockReturnValue(false);
+    const vcInstant = new VoiceController({
+      audioControl: vi.fn().mockResolvedValue(true),
+      transcribe: vi.fn().mockResolvedValue('hello'),
+      onSend,
+      onState: () => {},
+      getMode: () => 'instant',
+    });
+
+    await vcInstant.startRecording('#even');
+    vcInstant.pushPcm(new Uint8Array(MIN_RECORDING_BYTES));
+    await vcInstant.stopAndTranscribe();
+    expect(vcInstant.state).toEqual({ kind: 'notice', message: 'Offline · Not sent' });
+
+    const vcConfirm = new VoiceController({
+      audioControl: vi.fn().mockResolvedValue(true),
+      transcribe: vi.fn().mockResolvedValue('hello confirm'),
+      onSend,
+      onState: () => {},
+      getMode: () => 'confirm',
+    });
+
+    await vcConfirm.startRecording('#even');
+    vcConfirm.pushPcm(new Uint8Array(MIN_RECORDING_BYTES));
+    await vcConfirm.stopAndTranscribe();
+    expect(vcConfirm.state.kind).toBe('confirming');
+    vcConfirm.confirmSend();
+    expect(vcConfirm.state).toEqual({ kind: 'notice', message: 'Offline · Not sent' });
+  });
+
+  it('cancelActive stops recording, clears chunks, and aborts in-flight transcription', async () => {
+    const audioControl = vi.fn().mockResolvedValue(true);
+    let resolveTranscribe!: (text: string) => void;
+    const transcribe = vi.fn().mockImplementation(() => new Promise<string>((r) => { resolveTranscribe = r; }));
+    const onSend = vi.fn();
+
+    const vc = new VoiceController({
+      audioControl,
+      transcribe,
+      onSend,
+      onState: () => {},
+      getMode: () => 'instant',
+    });
+
+    // No-op when idle
+    await vc.cancelActive();
+    expect(audioControl).not.toHaveBeenCalled();
+
+    // Cancel while recording closes mic and discards chunks
+    await vc.startRecording('#even');
+    vc.pushPcm(new Uint8Array(MIN_RECORDING_BYTES));
+    await vc.cancelActive();
+    expect(audioControl).toHaveBeenLastCalledWith(false);
+    expect(vc.state.kind).toBe('idle');
+    // Subsequent stopAndTranscribe is a no-op with cleared chunks
+    await vc.stopAndTranscribe();
+    expect(transcribe).not.toHaveBeenCalled();
+
+    // Cancel while transcribing increments sessionId so stale transcript is ignored
+    await vc.startRecording('#even');
+    vc.pushPcm(new Uint8Array(MIN_RECORDING_BYTES));
+    const stopPromise = vc.stopAndTranscribe();
+    await Promise.resolve();
+    expect(vc.state.kind).toBe('transcribing');
+
+    const audioCallsBefore = audioControl.mock.calls.length;
+    await vc.cancelActive();
+    expect(audioControl.mock.calls.length).toBe(audioCallsBefore); // already closed before transcribing
+    expect(vc.state.kind).toBe('idle');
+
+    resolveTranscribe('stale');
+    await stopPromise;
+    expect(onSend).not.toHaveBeenCalled();
+    expect(vc.state.kind).toBe('idle');
+  });
 });

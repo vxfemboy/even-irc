@@ -3,10 +3,12 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -87,9 +89,16 @@ func randomToken() string {
 	return hex.EncodeToString(b)
 }
 
-func (s *server) resolvePairing(r *http.Request) (*store.Pairing, error) {
+func bearerFromRequest(r *http.Request) string {
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		return s.st.GetByToken(strings.TrimPrefix(auth, "Bearer "))
+		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	return ""
+}
+
+func (s *server) resolvePairing(r *http.Request) (*store.Pairing, error) {
+	if tok := bearerFromRequest(r); tok != "" {
+		return s.st.GetByToken(tok)
 	}
 	if tok := r.URL.Query().Get("token"); tok != "" {
 		return s.st.GetByToken(tok)
@@ -118,19 +127,68 @@ func (s *server) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sojuWsUrl, username, and password are required"})
 		return
 	}
+	if strings.ContainsAny(req.SojuWsURL, "\r\n\x00") || strings.ContainsAny(req.Password, "\r\n\x00") ||
+		strings.ContainsAny(req.RecipientID, "\r\n\x00") || strings.ContainsAny(req.PairToken, "\r\n\x00") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid control characters in request"})
+		return
+	}
+	parsedWS, err := url.Parse(req.SojuWsURL)
+	if err != nil || (parsedWS.Scheme != "ws" && parsedWS.Scheme != "wss") || parsedWS.Host == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sojuWsUrl must be a valid ws:// or wss:// URL"})
+		return
+	}
 	if req.Nick == "" {
 		req.Nick = req.Username
 	}
+	if !ircclient.IsValidToken(req.Username) || !ircclient.IsValidToken(req.Nick) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid IRC username or nick"})
+		return
+	}
+	for _, ch := range req.PinnedChannels {
+		if !ircclient.IsValidToken(ch) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pinned channel"})
+			return
+		}
+	}
+
 	ircCtx, cancel := context.WithTimeout(r.Context(), ircCallTimeout)
 	defer cancel()
 	if err := s.irc.VerifyLogin(ircCtx, req.SojuWsURL, req.Username, req.Password, req.Nick); err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
-	token := req.PairToken
+
+	bearerToken := bearerFromRequest(r)
+	var existing *store.Pairing
+	token := ""
+	if req.PairToken != "" && bearerToken != "" && subtle.ConstantTimeCompare([]byte(bearerToken), []byte(req.PairToken)) == 1 {
+		if prev, err := s.st.GetByToken(req.PairToken); err == nil {
+			existing = prev
+			token = prev.PairToken
+		}
+	}
 	if token == "" {
 		token = randomToken()
 	}
+
+	lastNotifiedAt := time.Now().UTC().Add(-5 * time.Minute)
+	var notifiedMsgIDs []string
+	if existing != nil {
+		if !existing.LastNotifiedAt.IsZero() {
+			lastNotifiedAt = existing.LastNotifiedAt
+		}
+		notifiedMsgIDs = existing.NotifiedMsgIDs
+	} else if req.RecipientID != "" {
+		if prev, err := s.st.GetByRecipientID(req.RecipientID); err == nil {
+			if strings.EqualFold(prev.Username, req.Username) && prev.SojuWsURL == req.SojuWsURL {
+				if !prev.LastNotifiedAt.IsZero() {
+					lastNotifiedAt = prev.LastNotifiedAt
+				}
+				notifiedMsgIDs = prev.NotifiedMsgIDs
+			}
+		}
+	}
+
 	p := store.Pairing{
 		PairToken:      token,
 		RecipientID:    req.RecipientID,
@@ -139,14 +197,19 @@ func (s *server) handlePair(w http.ResponseWriter, r *http.Request) {
 		Password:       req.Password,
 		Nick:           req.Nick,
 		PinnedChannels: req.PinnedChannels,
-		LastNotifiedAt: time.Now().UTC().Add(-5 * time.Minute),
+		LastNotifiedAt: lastNotifiedAt,
+		NotifiedMsgIDs: notifiedMsgIDs,
 	}
-	if err := s.st.UpsertPairing(p); err != nil {
+	removedTokens, err := s.st.UpsertPairingClean(p)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	s.mu.Lock()
 	delete(s.widgetCache, token)
+	for _, oldTok := range removedTokens {
+		delete(s.widgetCache, oldTok)
+	}
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]string{"pairToken": token})
 }
@@ -218,8 +281,12 @@ func (s *server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []notify.Item{}
 	}
-	if !latest.IsZero() {
-		if err := s.st.UpdateNotifyCursor(p.PairToken, latest, seen); err != nil {
+	if len(items) > 0 || (!latest.IsZero() && latest.After(p.LastNotifiedAt)) {
+		nextAt := latest
+		if nextAt.IsZero() || nextAt.Before(p.LastNotifiedAt) {
+			nextAt = p.LastNotifiedAt
+		}
+		if err := s.st.UpdateNotifyCursor(p.PairToken, nextAt, seen); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}

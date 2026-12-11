@@ -6,6 +6,7 @@ import {
   MenuItemProperty,
   OsEventTypeList,
   RebuildPageContainer,
+  StartUpPageCreateResult,
   TextContainerProperty,
   TextContainerUpgrade,
   type EvenAppBridge,
@@ -71,6 +72,10 @@ export class GlassesUIController {
       () => undefined,
     );
     return next;
+  }
+
+  runBridgeOp<T>(op: () => Promise<T>): Promise<T> {
+    return this.enqueueBridge(op);
   }
 
   async init(): Promise<void> {
@@ -153,13 +158,15 @@ export class GlassesUIController {
 
     const menuObject = this.buildMenu();
 
+    const ircStatus = this.irc.lastError ? `error: ${this.irc.lastError}` : this.irc.status;
+
     if (this._view === 'list') {
       const buffers = this.irc.store.getSortedBuffers().slice(0, MAX_LIST_ITEMS);
       const labels =
         buffers.length > 0
           ? buffers.map((b) => formatBufferLabel(b).slice(0, MAX_LIST_ITEM_CHARS))
           : ['(No channels — check phone settings)'];
-      const headerContent = `IRC · ${this.irc.status}`.slice(0, MAX_PAGE_TEXT_CHARS);
+      const headerContent = `IRC · ${ircStatus}`.slice(0, MAX_PAGE_TEXT_CHARS);
       const signature = JSON.stringify({ view: 'list', headerContent, labels });
       if (this.initialized && !forceRebuild && signature === this.lastRenderSignature) return;
 
@@ -186,11 +193,12 @@ export class GlassesUIController {
         }),
       });
       const data = { containerTotalNum: 2, textObject: [header], listObject: [list], menuObject };
-      await this.commitFullPage(data);
-      this.renderedView = 'list';
-      this.lastHeaderContent = headerContent;
-      this.lastChatContent = '';
-      this.lastRenderSignature = signature;
+      if (await this.commitFullPage(data)) {
+        this.renderedView = 'list';
+        this.lastHeaderContent = headerContent;
+        this.lastChatContent = '';
+        this.lastRenderSignature = signature;
+      }
       return;
     }
 
@@ -220,17 +228,18 @@ export class GlassesUIController {
         content: bodyContent,
       });
       const data = { containerTotalNum: 2, textObject: [header, body], menuObject };
-      await this.commitFullPage(data);
-      this.renderedView = 'confirm';
-      this.lastHeaderContent = headerContent;
-      this.lastChatContent = bodyContent;
-      this.lastRenderSignature = signature;
+      if (await this.commitFullPage(data)) {
+        this.renderedView = 'confirm';
+        this.lastHeaderContent = headerContent;
+        this.lastChatContent = bodyContent;
+        this.lastRenderSignature = signature;
+      }
       return;
     }
 
     const target = this.activeBuffer || '(none)';
     const buf = this.activeBuffer ? this.irc.store.getBuffer(this.activeBuffer) : undefined;
-    let statusTag: string = this.irc.status;
+    let statusTag: string = ircStatus;
     if (vState.kind === 'recording') statusTag = 'REC • Listening...';
     else if (vState.kind === 'transcribing') statusTag = 'Transcribing...';
     else if (vState.kind === 'notice') statusTag = vState.message;
@@ -308,11 +317,12 @@ export class GlassesUIController {
       content: chatContent,
     });
     const data = { containerTotalNum: 2, textObject: [header, chat], menuObject };
-    await this.commitFullPage(data);
-    this.renderedView = 'chat';
-    this.lastHeaderContent = headerContent;
-    this.lastChatContent = chatContent;
-    this.lastRenderSignature = signature;
+    if (await this.commitFullPage(data)) {
+      this.renderedView = 'chat';
+      this.lastHeaderContent = headerContent;
+      this.lastChatContent = chatContent;
+      this.lastRenderSignature = signature;
+    }
   }
 
   private async commitFullPage(data: {
@@ -320,14 +330,17 @@ export class GlassesUIController {
     textObject: TextContainerProperty[];
     listObject?: ListContainerProperty[];
     menuObject: MenuContainerProperty;
-  }): Promise<void> {
-    await this.enqueueBridge(async () => {
+  }): Promise<boolean> {
+    return this.enqueueBridge(async () => {
       if (!this.initialized) {
-        await this.bridge.createStartUpPageContainer(new CreateStartUpPageContainer(data));
-        this.initialized = true;
-      } else {
-        await this.bridge.rebuildPageContainer(new RebuildPageContainer(data));
+        const res = await this.bridge.createStartUpPageContainer(new CreateStartUpPageContainer(data));
+        const ok = StartUpPageCreateResult.normalize(res) === StartUpPageCreateResult.success;
+        if (ok) {
+          this.initialized = true;
+        }
+        return ok;
       }
+      return (await this.bridge.rebuildPageContainer(new RebuildPageContainer(data))) === true;
     });
   }
 
@@ -348,7 +361,9 @@ export class GlassesUIController {
           await this.render();
           return;
         case MENU_TOGGLE_MIC:
+          await this.voice.cancelActive();
           this.onToggleMic();
+          await this.render();
           return;
       }
     }
@@ -383,7 +398,12 @@ export class GlassesUIController {
     if (!sys) return;
     const type = sys.eventType ?? OsEventTypeList.CLICK_EVENT;
 
-    if (type === OsEventTypeList.FOREGROUND_EXIT_EVENT) {
+    if (
+      type === OsEventTypeList.FOREGROUND_EXIT_EVENT ||
+      type === OsEventTypeList.ABNORMAL_EXIT_EVENT ||
+      type === OsEventTypeList.SYSTEM_EXIT_EVENT
+    ) {
+      await this.voice.cancelActive();
       await this.persistState();
       return;
     }
@@ -408,6 +428,7 @@ export class GlassesUIController {
 
     if (this._view === 'chat') {
       if (type === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+        await this.voice.cancelActive();
         this._view = 'list';
         this.activeBuffer = null;
         this.irc.setActiveTarget(null);

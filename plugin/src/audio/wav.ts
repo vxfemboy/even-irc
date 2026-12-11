@@ -18,19 +18,28 @@ export function concatPcmChunks(chunks: Uint8Array[], maxBytes = MAX_RECORDING_B
   return out;
 }
 
+const STT_FETCH_TIMEOUT_MS = 15_000;
+
 export async function uploadPcmToSTT(companionUrl: string, pairToken: string, pcm: Uint8Array): Promise<string> {
   const base = companionUrl.replace(/\/+$/, '');
-  const resp = await fetch(`${base}/api/stt`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${pairToken}`,
-      'Content-Type': 'audio/pcm',
-    },
-    body: new Blob([pcm.slice()]),
-  });
-  if (!resp.ok) {
-    throw new Error(`STT failed (${resp.status})`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), STT_FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetch(`${base}/api/stt`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${pairToken}`,
+        'Content-Type': 'audio/pcm',
+      },
+      body: new Blob([pcm.slice()]),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`STT failed (${resp.status})`);
+    }
+    const data = (await resp.json()) as { text?: string };
+    return (data.text || '').trim();
+  } finally {
+    clearTimeout(timer);
   }
-  const data = (await resp.json()) as { text?: string };
-  return (data.text || '').trim();
 }

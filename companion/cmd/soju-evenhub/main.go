@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -21,20 +23,30 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func resolveEncryptionKey(rawKey string) (key []byte, ephemeral bool, err error) {
+	if rawKey == "" {
+		key = make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, key); err != nil {
+			return nil, false, err
+		}
+		return key, true, nil
+	}
+	if b, err := hex.DecodeString(rawKey); err == nil && len(b) == 32 {
+		return b, false, nil
+	}
+	sum := sha256.Sum256([]byte(rawKey))
+	return sum[:], false, nil
+}
+
 func main() {
 	listenAddr := envOr("LISTEN_ADDR", ":8080")
 	dbPath := envOr("DB_PATH", "./soju-evenhub.db")
-	rawKey := os.Getenv("ENCRYPTION_KEY")
-	var encKey []byte
-	if b, err := hex.DecodeString(rawKey); err == nil && len(b) == 32 {
-		encKey = b
-	} else {
-		if rawKey == "" {
-			log.Println("WARNING: ENCRYPTION_KEY not set; using ephemeral development key")
-			rawKey = "dev-ephemeral-key-change-me"
-		}
-		sum := sha256.Sum256([]byte(rawKey))
-		encKey = sum[:]
+	encKey, ephemeral, err := resolveEncryptionKey(os.Getenv("ENCRYPTION_KEY"))
+	if err != nil {
+		log.Fatalf("generate encryption key: %v", err)
+	}
+	if ephemeral {
+		log.Println("WARNING: ENCRYPTION_KEY not set; generated random ephemeral key for this process only (existing pairings cannot be decrypted after restart)")
 	}
 
 	st, err := store.Open(dbPath, encKey)

@@ -1,7 +1,7 @@
 import { AudioInputSource, waitForEvenAppBridge } from '@evenrealities/even_hub_sdk';
 import { uploadPcmToSTT } from './audio/wav';
 import { VoiceController } from './audio/voice';
-import { SojuClient } from './irc/client';
+import { isValidIrcToken, SojuClient } from './irc/client';
 import { AppSettings, loadSettings, pairWithCompanion, saveSettings } from './settings/settings';
 import { GlassesUIController } from './ui/controller';
 
@@ -25,6 +25,7 @@ function bindSettingsForm(
   setField('password', initial.password);
   setField('nick', initial.nick);
   setField('companionUrl', initial.companionUrl);
+  setField('recipientId', initial.recipientId || '');
   setField('pinnedChannels', initial.pinnedChannels.join(', '));
   setField('micSource', initial.micSource);
   setField('voiceSendMode', initial.voiceSendMode);
@@ -43,6 +44,7 @@ function bindSettingsForm(
       password: getInput('password')?.value || '',
       nick: getInput('nick')?.value.trim() || '',
       companionUrl: getInput('companionUrl')?.value.trim() || '',
+      recipientId: getInput('recipientId')?.value.trim() || '',
       pinnedChannels: pinned,
       micSource: (getInput('micSource')?.value as 'glasses' | 'phone') || 'glasses',
       voiceSendMode: (getInput('voiceSendMode')?.value as 'confirm' | 'instant') || 'confirm',
@@ -58,18 +60,52 @@ function bindSettingsForm(
   return setStatus;
 }
 
+export async function detectRecipientId(
+  getUserInfo: () => Promise<{ uid?: number }>,
+  timeoutMs = 2000,
+): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const info = await Promise.race([
+      getUserInfo(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+    if (info && info.uid) {
+      return String(info.uid);
+    }
+  } catch {
+    // getUserInfo may be unsupported in dev/simulator hosts
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  return '';
+}
+
 async function bootstrap(): Promise<void> {
   const bridge = await waitForEvenAppBridge();
   let settings = await loadSettings(bridge);
-  const irc = new SojuClient();
+  if (!settings.recipientId) {
+    const detected = await detectRecipientId(() => bridge.getUserInfo());
+    if (detected) {
+      settings = { ...settings, recipientId: detected };
+    }
+  }
 
+  const irc = new SojuClient();
   let ui: GlassesUIController | null = null;
+  let setStatus: (msg: string) => void = () => {};
+
   const voice = new VoiceController({
-    audioControl: (isOpen) =>
-      bridge.audioControl(
-        isOpen,
-        settings.micSource === 'phone' ? AudioInputSource.Phone : AudioInputSource.Glasses,
-      ),
+    audioControl: (isOpen) => {
+      const exec = () =>
+        bridge.audioControl(
+          isOpen,
+          settings.micSource === 'phone' ? AudioInputSource.Phone : AudioInputSource.Glasses,
+        );
+      return ui ? ui.runBridgeOp(exec) : exec();
+    },
     transcribe: (pcm) => uploadPcmToSTT(settings.companionUrl, settings.pairToken, pcm),
     onSend: (target, text) => irc.sendPrivmsg(target, text),
     onState: () => {
@@ -86,6 +122,9 @@ async function bootstrap(): Promise<void> {
   });
 
   irc.onStateChange(() => {
+    if (irc.lastError) {
+      setStatus(`Error: ${irc.lastError}`);
+    }
     void ui?.render();
   });
 
@@ -93,9 +132,29 @@ async function bootstrap(): Promise<void> {
     void ui?.handleEvent(event);
   });
 
+  window.addEventListener('beforeunload', () => {
+    void voice.cancelActive();
+    irc.disconnect();
+  });
+
   await ui.init();
 
   const applyAndConnect = async (next: AppSettings) => {
+    if (!isValidIrcToken(next.username)) {
+      throw new Error('IRC username must not contain spaces or control characters');
+    }
+    const effectiveNick = next.nick || next.username;
+    if (!isValidIrcToken(effectiveNick)) {
+      throw new Error('IRC nick must not contain spaces or control characters');
+    }
+    for (const ch of next.pinnedChannels) {
+      if (!isValidIrcToken(ch)) {
+        throw new Error(`Invalid pinned channel: ${ch}`);
+      }
+    }
+    if (next.micSource !== settings.micSource) {
+      await voice.cancelActive();
+    }
     const candidate = { ...next };
     if (candidate.companionUrl) {
       candidate.pairToken = await pairWithCompanion(candidate);
@@ -110,12 +169,12 @@ async function bootstrap(): Promise<void> {
         wsUrl: settings.sojuWsUrl,
         username: settings.username,
         password: settings.password,
-        nick: settings.nick || settings.username,
+        nick: effectiveNick,
       });
     }
   };
 
-  const setStatus = bindSettingsForm(() => settings, applyAndConnect);
+  setStatus = bindSettingsForm(() => settings, applyAndConnect);
   if (settings.sojuWsUrl && settings.username) {
     for (const ch of settings.pinnedChannels) irc.store.ensureBuffer(ch);
     irc.connect({
@@ -124,8 +183,13 @@ async function bootstrap(): Promise<void> {
       password: settings.password,
       nick: settings.nick || settings.username,
     });
-    setStatus('Connecting...');
+    setStatus(irc.lastError ? `Error: ${irc.lastError}` : 'Connecting...');
   }
 }
 
-void bootstrap();
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  void bootstrap().catch((err) => {
+    const el = document.getElementById('status');
+    if (el) el.textContent = `Init error: ${err instanceof Error ? err.message : String(err)}`;
+  });
+}
