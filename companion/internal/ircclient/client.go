@@ -171,11 +171,11 @@ func (c *WSClient) FetchSnapshot(ctx context.Context, wsURL, username, password,
 				case "BATCH":
 					if len(m.Params) > 0 && strings.HasPrefix(m.Params[0], "+") {
 						batchID = m.Params[0][1:]
-					} else if len(m.Params) > 0 && strings.HasPrefix(m.Params[0], "-") && m.Params[0][1:] == batchID {
+					} else if len(m.Params) > 0 && strings.HasPrefix(m.Params[0], "-") && batchID != "" && m.Params[0][1:] == batchID {
 						done = true
 					}
 				case "PRIVMSG":
-					if len(m.Params) >= 2 {
+					if batchID != "" && m.Tags["batch"] == batchID && len(m.Params) >= 2 {
 						ts, _ := time.Parse(time.RFC3339Nano, m.Tags["time"])
 						cm := ChatMessage{
 							MsgID:  m.Tags["msgid"],
