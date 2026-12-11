@@ -9,9 +9,20 @@
   "description": "Read and reply to IRC channels and DMs via your soju bouncer with hold-to-speak and a Dashboard Widget.",
   "author": "soju-evenhub",
   "entrypoint": "index.html",
-  "permissions": {
-    "network": ["https://*", "wss://*"],
-    "g2-microphone": true,
-    "phone-microphone": true
-  }
+  "supported_languages": ["en"],
+  "permissions": [
+    {
+      "name": "network",
+      "desc": "Connects to your soju bouncer WebSocket and companion HTTPS service.",
+      "whitelist": ["https://*", "wss://*"]
+    },
+    {
+      "name": "g2-microphone",
+      "desc": "Captures hold-to-speak voice replies using the G2 glasses microphone."
+    },
+    {
+      "name": "phone-microphone",
+      "desc": "Optional fallback microphone on the paired phone for voice replies."
+    }
+  ]
 }

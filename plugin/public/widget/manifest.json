@@ -18,7 +18,14 @@
     }
   },
   "notify": {
+    "interval": 60,
     "endpoint": "https://irc.example.com/api/notify"
+  },
+  "bindings": {
+    "header": { "from": "data.header" },
+    "summary": { "from": "data.summary" },
+    "channels": { "from": "data.channels" },
+    "latest": { "from": "data.latest" }
   },
   "defaultData": {
     "config": {},

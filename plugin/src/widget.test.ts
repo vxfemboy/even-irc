@@ -7,8 +7,12 @@ describe('Dashboard Widget bundle constraints', () => {
   const manifest = JSON.parse(readFileSync(resolve(widgetDir, 'manifest.json'), 'utf8'));
   const layout = JSON.parse(readFileSync(resolve(widgetDir, 'layout.json'), 'utf8'));
 
-  it('enforces interval >= 60 and <= 32 UTF-8 byte defaultData strings', () => {
+  it('enforces interval >= 60, notify.interval >= 60, bindings, and <= 32 UTF-8 byte defaultData strings', () => {
     expect(manifest.data.interval).toBeGreaterThanOrEqual(60);
+    expect(manifest.notify.interval).toBeGreaterThanOrEqual(60);
+    for (const c of [...layout.card.textObject, ...layout.expanded.textObject]) {
+      expect(manifest.bindings[c.containerName]).toBeDefined();
+    }
     const enc = new TextEncoder();
     for (const [k, v] of Object.entries(manifest.defaultData.response)) {
       expect(enc.encode(String(v)).length, `defaultData.${k}`).toBeLessThanOrEqual(32);
