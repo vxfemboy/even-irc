@@ -22,6 +22,7 @@ export class VoiceController {
   private chunks: Uint8Array[] = [];
   private totalBytes = 0;
   private target = '';
+  private sessionId = 0;
 
   constructor(private deps: VoiceDeps) {}
 
@@ -35,11 +36,21 @@ export class VoiceController {
   }
 
   async startRecording(target: string): Promise<void> {
+    const session = ++this.sessionId;
     this.target = target;
     this.chunks = [];
     this.totalBytes = 0;
     this.setState({ kind: 'recording' });
-    await this.deps.audioControl(true);
+    try {
+      const ok = await this.deps.audioControl(true);
+      if (session !== this.sessionId) return;
+      if (!ok) {
+        this.setState({ kind: 'notice', message: 'Mic error' });
+      }
+    } catch {
+      if (session !== this.sessionId) return;
+      this.setState({ kind: 'notice', message: 'Mic error' });
+    }
   }
 
   pushPcm(chunk: Uint8Array): void {
@@ -51,6 +62,8 @@ export class VoiceController {
 
   async stopAndTranscribe(): Promise<void> {
     if (this._state.kind !== 'recording') return;
+    const session = ++this.sessionId;
+    const target = this.target;
     const pcm = concatPcmChunks(this.chunks);
     this.chunks = [];
     this.totalBytes = 0;
@@ -59,6 +72,7 @@ export class VoiceController {
     } catch {
       // ensure we continue even if host reports already closed
     }
+    if (session !== this.sessionId) return;
 
     if (pcm.byteLength < MIN_RECORDING_BYTES) {
       this.setState({ kind: 'notice', message: 'Hold longer to speak' });
@@ -68,17 +82,19 @@ export class VoiceController {
     this.setState({ kind: 'transcribing' });
     try {
       const text = (await this.deps.transcribe(pcm)).trim();
+      if (session !== this.sessionId) return;
       if (!text) {
         this.setState({ kind: 'notice', message: 'No speech detected' });
         return;
       }
       if (this.deps.getMode() === 'instant') {
-        this.deps.onSend(this.target, text);
+        this.deps.onSend(target, text);
         this.setState({ kind: 'notice', message: 'Sent' });
       } else {
-        this.setState({ kind: 'confirming', transcript: text, target: this.target });
+        this.setState({ kind: 'confirming', transcript: text, target });
       }
     } catch {
+      if (session !== this.sessionId) return;
       this.setState({ kind: 'notice', message: 'STT error' });
     }
   }
@@ -91,6 +107,7 @@ export class VoiceController {
   }
 
   cancelConfirm(): void {
+    ++this.sessionId;
     this.setState({ kind: 'idle' });
   }
 }
