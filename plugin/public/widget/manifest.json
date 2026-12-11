@@ -1,0 +1,32 @@
+{
+  "layout": "layout.json",
+  "icon": "icon.png",
+  "config": {},
+  "interval": { "seconds": 60 },
+  "data": {
+    "interval": 60,
+    "endpoint": "https://irc.example.com/api/widget",
+    "request": {
+      "method": "GET",
+      "url": "https://irc.example.com/api/widget"
+    },
+    "responseMap": {
+      "header": "$.header",
+      "summary": "$.summary",
+      "channels": "$.channels",
+      "latest": "$.latest"
+    }
+  },
+  "notify": {
+    "endpoint": "https://irc.example.com/api/notify"
+  },
+  "defaultData": {
+    "config": {},
+    "response": {
+      "header": "IRC",
+      "summary": "Open plugin to pair",
+      "channels": "",
+      "latest": ""
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "config": {},
+  "response": {
+    "header": "IRC · 2 unread",
+    "summary": "#even <alice> build is green",
+    "channels": "[2*] #even  #general",
+    "latest": "#even <alice> build is green\n#general <bob> ready"
+  }
+}

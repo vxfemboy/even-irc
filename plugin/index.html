@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Soju IRC Settings</title>
+    <style>
+      body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 16px; }
+      h1 { font-size: 1.2rem; margin-top: 0; }
+      label { display: block; margin-top: 12px; font-size: 0.9rem; color: #bbb; }
+      input, select { width: 100%; box-sizing: border-box; padding: 10px; margin-top: 4px; background: #222; color: #fff; border: 1px solid #444; border-radius: 6px; }
+      button { margin-top: 16px; width: 100%; padding: 12px; background: #2d7d46; color: #fff; border: none; border-radius: 6px; font-size: 1rem; font-weight: 600; }
+      #status { margin-top: 12px; font-size: 0.85rem; color: #9fd; }
+    </style>
+  </head>
+  <body>
+    <h1>Soju IRC — Even G2</h1>
+    <form id="settings-form">
+      <label>soju WebSocket URL<input id="sojuWsUrl" type="url" placeholder="wss://irc.example.com/ws" required /></label>
+      <label>IRC Username<input id="username" type="text" required /></label>
+      <label>IRC Password<input id="password" type="password" required /></label>
+      <label>Highlight Nick<input id="nick" type="text" placeholder="defaults to username" /></label>
+      <label>Companion HTTPS URL<input id="companionUrl" type="url" placeholder="https://irc.example.com" required /></label>
+      <label>Pinned Widget Channels<input id="pinnedChannels" type="text" placeholder="#even, #ops" /></label>
+      <label>Microphone Source
+        <select id="micSource">
+          <option value="glasses">Glasses Mic (G2)</option>
+          <option value="phone">Phone Mic</option>
+        </select>
+      </label>
+      <label>Voice Send Mode
+        <select id="voiceSendMode">
+          <option value="confirm">Preview &amp; Confirm (Default)</option>
+          <option value="instant">Instant Send</option>
+        </select>
+      </label>
+      <button type="submit">Save &amp; Connect</button>
+    </form>
+    <div id="status">Ready</div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

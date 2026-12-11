@@ -1,0 +1,17 @@
+{
+  "package_id": "com.evenrealities.sojuirc",
+  "edition": "202601",
+  "name": "Soju IRC",
+  "version": "0.1.0",
+  "min_app_version": "2.5.0",
+  "min_sdk_version": "0.0.16",
+  "tagline": "IRC client for soju bouncers",
+  "description": "Read and reply to IRC channels and DMs via your soju bouncer with hold-to-speak and a Dashboard Widget.",
+  "author": "soju-evenhub",
+  "entrypoint": "index.html",
+  "permissions": {
+    "network": ["https://*", "wss://*"],
+    "g2-microphone": true,
+    "phone-microphone": true
+  }
+}
