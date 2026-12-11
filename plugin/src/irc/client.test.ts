@@ -82,6 +82,7 @@ describe('SojuClient', () => {
 
     ws.emit('@time=2026-12-10T10:00:00Z;msgid=dm1 :bob!u@h PRIVMSG alice :secret dm');
     expect(client.store.getBuffer('bob')?.messages[0].text).toBe('secret dm');
+    expect(client.store.getBuffer('bob')?.mention).toBe(true);
 
     client.setActiveTarget('#even');
     client.requestLatestHistory('#even', 10);

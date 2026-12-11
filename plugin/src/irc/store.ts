@@ -33,12 +33,23 @@ export class IrcStore {
     if (b.messages.length > MAX_MESSAGES) {
       b.messages.splice(0, b.messages.length - MAX_MESSAGES);
     }
-    const isSelf = entry.sender.toLowerCase() === selfNick.toLowerCase();
+    const isSelf = selfNick !== '' && entry.sender.toLowerCase() === selfNick.toLowerCase();
     if (!isSelf && activeTarget !== target) {
       b.unread += 1;
-      const re = new RegExp(`\\b${selfNick.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
-      if (target.toLowerCase() === selfNick.toLowerCase() || re.test(entry.text)) {
+      const isDm =
+        (!target.startsWith('#') && !target.startsWith('&')) ||
+        (selfNick !== '' && target.toLowerCase() === selfNick.toLowerCase());
+      if (isDm) {
         b.mention = true;
+      } else if (selfNick !== '') {
+        const escaped = selfNick.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(
+          `(?:^|[^a-zA-Z0-9_\\[\\]\\\\\`^{}|-])${escaped}(?=$|[^a-zA-Z0-9_\\[\\]\\\\\`^{}|-])`,
+          'i',
+        );
+        if (re.test(entry.text)) {
+          b.mention = true;
+        }
       }
     }
   }
@@ -47,7 +58,17 @@ export class IrcStore {
     const b = this.ensureBuffer(target);
     const existing = new Set(b.messages.map((m) => m.id).filter(Boolean));
     const fresh = entries.filter((e) => !e.id || !existing.has(e.id));
-    b.messages = [...fresh, ...b.messages].slice(-MAX_MESSAGES);
+    if (fresh.length === 0) return;
+    const combined = [...fresh, ...b.messages];
+    if (combined.every((e) => Boolean(e.time))) {
+      combined.sort((x, y) => {
+        const tx = Date.parse(x.time);
+        const ty = Date.parse(y.time);
+        if (!Number.isNaN(tx) && !Number.isNaN(ty)) return tx - ty;
+        return x.time < y.time ? -1 : x.time > y.time ? 1 : 0;
+      });
+    }
+    b.messages = combined.slice(-MAX_MESSAGES);
   }
 
   markRead(target: string): void {

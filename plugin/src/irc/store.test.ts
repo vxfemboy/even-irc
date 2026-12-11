@@ -42,7 +42,7 @@ describe('IrcStore', () => {
     expect(st.getBuffer('#even')?.mention).toBe(false);
   });
 
-  it('does not increment unread for activeTarget and escapes special regex chars in selfNick', () => {
+  it('handles activeTarget, IRC nick mention boundaries, empty selfNick, and DM mentions', () => {
     const st = new IrcStore();
     st.addMessage('#even', { id: '1', sender: 'bob', text: 'hi alice[bot]', time: '2026-12-10T10:00:00Z' }, 'alice[bot]', '#even');
     expect(st.getBuffer('#even')?.unread).toBe(0);
@@ -50,6 +50,36 @@ describe('IrcStore', () => {
 
     st.addMessage('#ops', { id: '2', sender: 'bob', text: 'ping alice[bot]?', time: '2026-12-10T10:01:00Z' }, 'alice[bot]', '#even');
     expect(st.getBuffer('#ops')?.unread).toBe(1);
-    expect(st.getBuffer('#ops')?.mention).toBe(false);
+    expect(st.getBuffer('#ops')?.mention).toBe(true);
+
+    st.addMessage('#brackets', { id: '3', sender: 'bob', text: 'hey [alice]!', time: '2026-12-10T10:01:00Z' }, '[alice]', '#even');
+    expect(st.getBuffer('#brackets')?.mention).toBe(true);
+
+    st.addMessage('#falsepos', { id: '4', sender: 'bob', text: 'alice[bot] joined', time: '2026-12-10T10:01:00Z' }, 'alice', '#even');
+    expect(st.getBuffer('#falsepos')?.mention).toBe(false);
+
+    st.addMessage('#emptynick', { id: '5', sender: 'bob', text: 'hello world', time: '2026-12-10T10:01:00Z' }, '', '#even');
+    expect(st.getBuffer('#emptynick')?.mention).toBe(false);
+
+    st.addMessage('bob', { id: '6', sender: 'bob', text: 'secret dm without nick', time: '2026-12-10T10:02:00Z' }, 'alice', '#even');
+    expect(st.getBuffer('bob')?.unread).toBe(1);
+    expect(st.getBuffer('bob')?.mention).toBe(true);
+  });
+
+  it('merges history chronologically for both CHATHISTORY BEFORE and reconnect LATEST', () => {
+    const st = new IrcStore();
+    st.addMessage('#even', { id: 'm2', sender: 'bob', text: 'mid', time: '2026-12-10T10:02:00Z' }, 'alice', '#even');
+
+    st.prependHistory('#even', [
+      { id: 'm0', sender: 'bob', text: 'oldest', time: '2026-12-10T10:00:00Z' },
+      { id: 'm1', sender: 'bob', text: 'older', time: '2026-12-10T10:01:00Z' },
+    ]);
+    expect(st.getBuffer('#even')?.messages.map((m) => m.id)).toEqual(['m0', 'm1', 'm2']);
+
+    st.prependHistory('#even', [
+      { id: 'm3', sender: 'carol', text: 'newer after reconnect', time: '2026-12-10T10:03:00Z' },
+      { id: 'm4', sender: 'carol', text: 'newest after reconnect', time: '2026-12-10T10:04:00Z' },
+    ]);
+    expect(st.getBuffer('#even')?.messages.map((m) => m.id)).toEqual(['m0', 'm1', 'm2', 'm3', 'm4']);
   });
 });
