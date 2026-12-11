@@ -8,27 +8,44 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"soju-evenhub/internal/ircclient"
+	"soju-evenhub/internal/notify"
 	"soju-evenhub/internal/store"
 	"soju-evenhub/internal/stt"
 )
 
 type fakeIRC struct {
-	snap       *ircclient.Snapshot
-	verifyErr  error
-	fetchErr   error
-	fetchCalls int
+	mu           sync.Mutex
+	snap         *ircclient.Snapshot
+	verifyErr    error
+	fetchErr     error
+	fetchCalls   int
+	sawDeadlines []bool
+	onFetch      func()
 }
 
 func (f *fakeIRC) VerifyLogin(ctx context.Context, wsURL, username, password, nick string) error {
+	_, ok := ctx.Deadline()
+	f.mu.Lock()
+	f.sawDeadlines = append(f.sawDeadlines, ok)
+	f.mu.Unlock()
 	return f.verifyErr
 }
 
 func (f *fakeIRC) FetchSnapshot(ctx context.Context, wsURL, username, password, nick string, targets []string, since time.Time) (*ircclient.Snapshot, error) {
+	_, ok := ctx.Deadline()
+	f.mu.Lock()
 	f.fetchCalls++
+	f.sawDeadlines = append(f.sawDeadlines, ok)
+	hook := f.onFetch
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if f.fetchErr != nil {
 		return nil, f.fetchErr
 	}
@@ -200,5 +217,119 @@ func TestHTTPAPIEdgeCases(t *testing.T) {
 	h.ServeHTTP(bigRec, bigReq)
 	if bigRec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized audio expected 413, got %d", bigRec.Code)
+	}
+}
+
+func TestIRCContextDeadlinesAndNotifySerialization(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "conc.db"), bytes.Repeat([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	irc := &fakeIRC{
+		snap: &ircclient.Snapshot{
+			Buffers:  []ircclient.BufferSummary{{Name: "#even", Unread: 1}},
+			Messages: []ircclient.ChatMessage{{MsgID: "m-conc", Target: "#even", Sender: "bob", Text: "ping alice", Time: now}},
+		},
+		onFetch: func() {
+			time.Sleep(25 * time.Millisecond)
+		},
+	}
+	h := NewServer(st, irc, &fakeSTT{text: "ok"}, "*")
+
+	pReq := httptest.NewRequest(http.MethodPost, "/api/pair", bytes.NewBufferString(`{"pairToken":"tok-c","sojuWsUrl":"wss://x/ws","username":"alice","password":"pw","nick":"alice","pinnedChannels":["#even"]}`))
+	pRec := httptest.NewRecorder()
+	h.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d", pRec.Code)
+	}
+
+	// Widget call (also exercises deadline)
+	wReq := httptest.NewRequest(http.MethodGet, "/api/widget?token=tok-c", nil)
+	wRec := httptest.NewRecorder()
+	h.ServeHTTP(wRec, wReq)
+	if wRec.Code != http.StatusOK {
+		t.Fatalf("widget failed: %d", wRec.Code)
+	}
+
+	// Two concurrent notify calls must emit the message exactly once across both responses
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	totalItems := 0
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			nReq := httptest.NewRequest(http.MethodPost, "/api/notify?token=tok-c", nil)
+			nRec := httptest.NewRecorder()
+			h.ServeHTTP(nRec, nReq)
+			if nRec.Code != http.StatusOK {
+				t.Errorf("notify status %d: %s", nRec.Code, nRec.Body.String())
+				return
+			}
+			var body struct {
+				Notifications []notify.Item `json:"notifications"`
+			}
+			if err := json.Unmarshal(nRec.Body.Bytes(), &body); err != nil {
+				t.Errorf("unmarshal notify: %v", err)
+				return
+			}
+			mu.Lock()
+			totalItems += len(body.Notifications)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if totalItems != 1 {
+		t.Fatalf("expected 1 total notification across concurrent polls, got %d", totalItems)
+	}
+
+	// Verify all IRC calls received a context deadline
+	irc.mu.Lock()
+	deadlines := append([]bool(nil), irc.sawDeadlines...)
+	irc.mu.Unlock()
+	if len(deadlines) != 4 {
+		t.Fatalf("expected 4 IRC calls (1 verify + 1 widget + 2 notify), got %d", len(deadlines))
+	}
+	for i, ok := range deadlines {
+		if !ok {
+			t.Fatalf("IRC call %d missing context deadline", i)
+		}
+	}
+}
+
+func TestNotifyCursorPersistErrorReturns500(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "err.db"), bytes.Repeat([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertPairing(store.Pairing{
+		PairToken: "tok-err",
+		SojuWsURL: "wss://x/ws",
+		Username:  "alice",
+		Password:  "pw",
+		Nick:      "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	irc := &fakeIRC{
+		snap: &ircclient.Snapshot{
+			Messages: []ircclient.ChatMessage{{MsgID: "m-err", Target: "#even", Sender: "bob", Text: "hi alice", Time: now}},
+		},
+		onFetch: func() {
+			// Close DB mid-request so UpdateNotifyCursor fails.
+			_ = st.Close()
+		},
+	}
+	h := NewServer(st, irc, &fakeSTT{}, "*")
+	nReq := httptest.NewRequest(http.MethodPost, "/api/notify?token=tok-err", nil)
+	nRec := httptest.NewRecorder()
+	h.ServeHTTP(nRec, nReq)
+	if nRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when UpdateNotifyCursor fails, got %d: %s", nRec.Code, nRec.Body.String())
 	}
 }

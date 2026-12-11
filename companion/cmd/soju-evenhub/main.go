@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	"soju-evenhub/internal/httpapi"
 	"soju-evenhub/internal/ircclient"
@@ -49,8 +50,16 @@ func main() {
 	)
 	handler := httpapi.NewServer(st, &ircclient.WSClient{}, tr, envOr("ALLOWED_ORIGINS", "*"))
 
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	log.Printf("soju-evenhub listening on %s", listenAddr)
-	if err := http.ListenAndServe(listenAddr, handler); err != nil {
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

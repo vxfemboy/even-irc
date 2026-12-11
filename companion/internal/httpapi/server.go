@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,8 @@ import (
 	"soju-evenhub/internal/widget"
 )
 
+const ircCallTimeout = 12 * time.Second
+
 type cachedWidget struct {
 	payload widget.Payload
 	expires time.Time
@@ -29,6 +32,8 @@ type server struct {
 	allowedOrigins string
 	mu             sync.Mutex
 	widgetCache    map[string]cachedWidget
+	notifyMu       sync.Mutex
+	notifyLocks    map[string]*sync.Mutex
 }
 
 // NewServer constructs the companion HTTP API handler with CORS, health check, pairing, widget, notify, and STT routes.
@@ -39,6 +44,7 @@ func NewServer(st *store.Store, irc ircclient.Client, tr stt.Transcriber, allowe
 		tr:             tr,
 		allowedOrigins: allowedOrigins,
 		widgetCache:    map[string]cachedWidget{},
+		notifyLocks:    map[string]*sync.Mutex{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +121,9 @@ func (s *server) handlePair(w http.ResponseWriter, r *http.Request) {
 	if req.Nick == "" {
 		req.Nick = req.Username
 	}
-	if err := s.irc.VerifyLogin(r.Context(), req.SojuWsURL, req.Username, req.Password, req.Nick); err != nil {
+	ircCtx, cancel := context.WithTimeout(r.Context(), ircCallTimeout)
+	defer cancel()
+	if err := s.irc.VerifyLogin(ircCtx, req.SojuWsURL, req.Username, req.Password, req.Nick); err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
@@ -157,7 +165,9 @@ func (s *server) handleWidget(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
-	snap, err := s.irc.FetchSnapshot(r.Context(), p.SojuWsURL, p.Username, p.Password, p.Nick, p.PinnedChannels, time.Time{})
+	ircCtx, cancel := context.WithTimeout(r.Context(), ircCallTimeout)
+	defer cancel()
+	snap, err := s.irc.FetchSnapshot(ircCtx, p.SojuWsURL, p.Username, p.Password, p.Nick, p.PinnedChannels, time.Time{})
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -169,13 +179,37 @@ func (s *server) handleWidget(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, payload)
 }
 
+func (s *server) lockNotifyToken(token string) func() {
+	s.notifyMu.Lock()
+	mu, ok := s.notifyLocks[token]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.notifyLocks[token] = mu
+	}
+	s.notifyMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (s *server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	p, err := s.resolvePairing(r)
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unpaired"})
 		return
 	}
-	snap, err := s.irc.FetchSnapshot(r.Context(), p.SojuWsURL, p.Username, p.Password, p.Nick, p.PinnedChannels, p.LastNotifiedAt)
+	unlock := s.lockNotifyToken(p.PairToken)
+	defer unlock()
+
+	// Re-read under the per-token lock so concurrent polls observe the latest cursor and seen IDs.
+	p, err = s.st.GetByToken(p.PairToken)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unpaired"})
+		return
+	}
+
+	ircCtx, cancel := context.WithTimeout(r.Context(), ircCallTimeout)
+	defer cancel()
+	snap, err := s.irc.FetchSnapshot(ircCtx, p.SojuWsURL, p.Username, p.Password, p.Nick, p.PinnedChannels, p.LastNotifiedAt)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -185,7 +219,10 @@ func (s *server) handleNotify(w http.ResponseWriter, r *http.Request) {
 		items = []notify.Item{}
 	}
 	if !latest.IsZero() {
-		_ = s.st.UpdateNotifyCursor(p.PairToken, latest, seen)
+		if err := s.st.UpdateNotifyCursor(p.PairToken, latest, seen); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"notifications": items})
 }
