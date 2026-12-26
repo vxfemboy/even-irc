@@ -16,6 +16,7 @@ const MAX_MESSAGES = 200;
 
 export class IrcStore {
   private buffers = new Map<string, BufferState>();
+  private alphabetical: { name: string; buffer: BufferState }[] = [];
 
   ensureBuffer(name: string): BufferState {
     let b = this.buffers.get(name);
@@ -84,10 +85,16 @@ export class IrcStore {
   }
 
   getSortedBuffers(): BufferState[] {
-    return Array.from(this.buffers.values()).sort((a, b) => {
-      if (a.mention !== b.mention) return a.mention ? -1 : 1;
-      if ((a.unread > 0) !== (b.unread > 0)) return a.unread > 0 ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    });
+    // Buffers are shared with callers. Cache names, but read priorities on every request.
+    if (this.alphabetical.length !== this.buffers.size || this.alphabetical.some(({ name, buffer }) => name !== buffer.name)) {
+      this.alphabetical = Array.from(this.buffers.values(), (buffer) => ({ name: buffer.name, buffer }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    }
+    const groups: BufferState[][] = [[], [], [], []];
+    for (const { buffer } of this.alphabetical) {
+      const priority = (buffer.mention ? 0 : 2) + (buffer.unread > 0 ? 0 : 1);
+      groups[priority].push(buffer);
+    }
+    return groups[0].concat(groups[1], groups[2], groups[3]);
   }
 }

@@ -2,6 +2,45 @@ import { describe, expect, it } from 'vitest';
 import { IrcStore } from './store';
 
 describe('IrcStore', () => {
+  it('keeps list order current across arrivals, mentions, read markers and history', () => {
+    const st = new IrcStore();
+    const names = () => st.getSortedBuffers().map((b) => b.name);
+    const entry = { id: '1', sender: 'bob', text: 'hi', time: '2026-12-10T10:00:00Z' };
+    st.ensureBuffer('#z');
+    st.ensureBuffer('#a');
+    expect(names()).toEqual(['#a', '#z']);
+    st.prependHistory('#m', [entry]);
+    expect(names()).toEqual(['#a', '#m', '#z']);
+    st.addMessage('#z', entry, 'alice', null);
+    expect(names()).toEqual(['#z', '#a', '#m']);
+    st.addMessage('#m', { ...entry, id: '2' }, 'alice', null);
+    expect(names()).toEqual(['#m', '#z', '#a']);
+    st.addMessage('#z', { ...entry, text: 'alice!' }, 'alice', null);
+    expect(names()).toEqual(['#m', '#z', '#a']);
+    st.addMessage('#z', { ...entry, id: '3', text: 'alice!' }, 'alice', null);
+    expect(names()).toEqual(['#z', '#m', '#a']);
+    st.markRead('#z');
+    expect(names()).toEqual(['#m', '#a', '#z']);
+    st.markRead('#m');
+    expect(names()).toEqual(['#a', '#m', '#z']);
+  });
+
+  it('returns independent arrays with live buffer names and flags', () => {
+    const st = new IrcStore();
+    const z = st.ensureBuffer('#z');
+    const a = st.ensureBuffer('#a');
+    const m = st.ensureBuffer('#m');
+    st.getSortedBuffers().reverse();
+    expect(st.getSortedBuffers()).toEqual([a, m, z]);
+    z.name = '#b';
+    expect(st.getSortedBuffers()).toEqual([a, z, m]);
+    m.mention = true;
+    z.mention = true;
+    m.unread = 1;
+    a.unread = 1;
+    expect(st.getSortedBuffers()).toEqual([m, z, a]);
+  });
+
   it('sorts mentions first, then unreads, then alphabetical, and caps at 200 messages', () => {
     const st = new IrcStore();
     st.addMessage('#zeta', { id: '1', sender: 'bob', text: 'hi', time: '2026-12-10T10:00:00Z' }, 'alice', null);
