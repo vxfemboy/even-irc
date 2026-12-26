@@ -41,6 +41,26 @@ describe('IrcStore', () => {
     expect(st.getSortedBuffers()).toEqual([m, z, a]);
   });
 
+  it('preserves insertion order for tied names after a rename and more joins', () => {
+    const st = new IrcStore();
+    const first = st.ensureBuffer('#z');
+    const second = st.ensureBuffer('#a');
+    expect(st.getSortedBuffers()[0]).toBe(second);
+
+    first.name = '#a';
+    const last = st.ensureBuffer('#m');
+    const sorted = st.getSortedBuffers();
+    expect(sorted).toHaveLength(3);
+    expect(sorted[0]).toBe(first);
+    expect(sorted[1]).toBe(second);
+    expect(sorted[2]).toBe(last);
+
+    second.unread = 1;
+    expect(st.getSortedBuffers()[0]).toBe(second);
+    st.markRead('#a');
+    expect(st.getSortedBuffers()[0]).toBe(first);
+  });
+
   it('sorts mentions first, then unreads, then alphabetical, and caps at 200 messages', () => {
     const st = new IrcStore();
     st.addMessage('#zeta', { id: '1', sender: 'bob', text: 'hi', time: '2026-12-10T10:00:00Z' }, 'alice', null);

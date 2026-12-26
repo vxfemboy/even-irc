@@ -17,12 +17,15 @@ const MAX_MESSAGES = 200;
 export class IrcStore {
   private buffers = new Map<string, BufferState>();
   private alphabetical: { name: string; buffer: BufferState }[] = [];
+  private needsSort = false;
 
   ensureBuffer(name: string): BufferState {
     let b = this.buffers.get(name);
     if (!b) {
       b = { name, unread: 0, mention: false, messages: [] };
       this.buffers.set(name, b);
+      this.alphabetical.push({ name, buffer: b });
+      this.needsSort = true;
     }
     return b;
   }
@@ -85,10 +88,14 @@ export class IrcStore {
   }
 
   getSortedBuffers(): BufferState[] {
-    // Buffers are shared with callers. Cache names, but read priorities on every request.
-    if (this.alphabetical.length !== this.buffers.size || this.alphabetical.some(({ name, buffer }) => name !== buffer.name)) {
-      this.alphabetical = Array.from(this.buffers.values(), (buffer) => ({ name: buffer.name, buffer }))
-        .sort((a, b) => a.name.localeCompare(b.name));
+    // A rename can create a tie. Restore insertion order before the stable sort.
+    if (this.alphabetical.some(({ name, buffer }) => name !== buffer.name)) {
+      this.alphabetical = Array.from(this.buffers.values(), (buffer) => ({ name: buffer.name, buffer }));
+      this.needsSort = true;
+    }
+    if (this.needsSort) {
+      this.alphabetical.sort((a, b) => a.name.localeCompare(b.name));
+      this.needsSort = false;
     }
     const groups: BufferState[][] = [[], [], [], []];
     for (const { buffer } of this.alphabetical) {
