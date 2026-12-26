@@ -62,6 +62,29 @@ func TestDetectMentionsAndDMsAndDedup(t *testing.T) {
 	}
 }
 
+func TestDetectDMsBeforeChannelMentions(t *testing.T) {
+	now := time.Unix(100, 0)
+	msgs := []ircclient.ChatMessage{
+		{MsgID: "dm", Target: "ALICE", Sender: "bob", Text: "hello", Time: now},
+		{MsgID: "self", Target: "alice", Sender: "Alice", Time: now.Add(time.Second)},
+		{MsgID: "miss", Target: "#room", Sender: "bob", Text: "malice", Time: now},
+		{MsgID: "hit", Target: "#room", Sender: "carol", Text: "Alice!", Time: now},
+		{MsgID: "dm", Target: "alice", Sender: "bob", Text: "hello", Time: now},
+	}
+	want := []Item{
+		{ID: "dm", Title: "DM · bob", Body: "hello", Timestamp: now},
+		{ID: "hit", Title: "#room · carol", Body: "Alice!", Timestamp: now},
+	}
+	items, seen, latest := Detect("alice", msgs[:2], nil)
+	if !slices.Equal(items, want[:1]) || !slices.Equal(seen, []string{"dm"}) || !latest.Equal(msgs[1].Time) {
+		t.Fatalf("direct: items=%v seen=%v latest=%v", items, seen, latest)
+	}
+	items, seen, latest = Detect("alice", msgs, nil)
+	if !slices.Equal(items, want) || !slices.Equal(seen, []string{"dm", "hit"}) || !latest.Equal(msgs[1].Time) {
+		t.Fatalf("mixed: items=%v seen=%v latest=%v", items, seen, latest)
+	}
+}
+
 func TestDetectEdgeCases(t *testing.T) {
 	t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 

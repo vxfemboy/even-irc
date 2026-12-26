@@ -57,17 +57,20 @@ func Detect(nick string, msgs []ircclient.ChatMessage, seenIDs []string) ([]Item
 		return nil, trimSeen(updatedSeen), latest
 	}
 
-	mentionRe := regexp.MustCompile(`(?i)(?:^|\W)` + regexp.QuoteMeta(nick) + `(?:$|\W)`)
-
+	var mentionRe *regexp.Regexp
 	var items []Item
 	for _, m := range msgs {
 		if strings.EqualFold(m.Sender, nick) {
 			continue
 		}
 		isDM := strings.EqualFold(m.Target, nick)
-		isMention := mentionRe.MatchString(m.Text)
-		if !isDM && !isMention {
-			continue
+		if !isDM {
+			if mentionRe == nil {
+				mentionRe = regexp.MustCompile(`(?i)(?:^|\W)` + regexp.QuoteMeta(nick) + `(?:$|\W)`)
+			}
+			if !mentionRe.MatchString(m.Text) {
+				continue
+			}
 		}
 		id := msgKey(m)
 		if _, exists := seen[id]; exists {
@@ -75,13 +78,13 @@ func Detect(nick string, msgs []ircclient.ChatMessage, seenIDs []string) ([]Item
 		}
 		seen[id] = struct{}{}
 		updatedSeen = append(updatedSeen, id)
-		title := fmt.Sprintf("%s · %s", m.Target, m.Sender)
+		target := m.Target
 		if isDM {
-			title = fmt.Sprintf("DM · %s", m.Sender)
+			target = "DM"
 		}
 		items = append(items, Item{
 			ID:        id,
-			Title:     title,
+			Title:     target + " · " + m.Sender,
 			Body:      m.Text,
 			Timestamp: m.Time,
 		})
