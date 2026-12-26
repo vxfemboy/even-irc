@@ -75,6 +75,27 @@ func TestBuildWidgetPayload(t *testing.T) {
 	}
 }
 
+func TestBuildChannelBoundary(t *testing.T) {
+	const prefix = "[2*] #a  "
+	name := strings.Repeat("x", MaxContainerBytes-len(prefix)-len("🌳"))
+	snap := &ircclient.Snapshot{Buffers: []ircclient.BufferSummary{
+		{Name: "#a", Unread: 2, Mention: true},
+		{Name: name + "🌳"},
+	}}
+	if got := Build(snap).Channels; got != prefix+name+"🌳" {
+		t.Fatalf("exact fit changed: %q", got)
+	}
+
+	snap.Buffers = append(snap.Buffers,
+		ircclient.BufferSummary{Name: "#hidden", Unread: 3},
+		ircclient.BufferSummary{Name: "#last", Unread: 7, Mention: true},
+	)
+	p := Build(snap)
+	if p.Channels != prefix+name+"..." || p.Header != "IRC · 12 unread" {
+		t.Fatalf("unexpected overflow: %+v", p)
+	}
+}
+
 func TestBuildWidgetPayloadEmptyAndBounds(t *testing.T) {
 	empty := Build(nil)
 	if empty.Header != "IRC · 0 unread" || empty.Summary != "No recent messages" || empty.Channels != "No pinned channels" || empty.Latest != "" {

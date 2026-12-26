@@ -53,20 +53,27 @@ func Build(snap *ircclient.Snapshot) Payload {
 		}
 	}
 	totalUnread := 0
-	var chanParts []string
-	for _, b := range snap.Buffers {
+	var channelList strings.Builder
+	for i, b := range snap.Buffers {
 		totalUnread += b.Unread
+		// Keep the first overflow so TruncateUTF8 can distinguish an exact fit.
+		if i > 0 && channelList.Len() <= MaxContainerBytes {
+			channelList.WriteString("  ")
+		}
+		if channelList.Len() > MaxContainerBytes {
+			continue
+		}
 		if b.Unread > 0 && b.Mention {
-			chanParts = append(chanParts, fmt.Sprintf("[%d*] %s", b.Unread, b.Name))
+			fmt.Fprintf(&channelList, "[%d*] %s", b.Unread, b.Name)
 		} else if b.Unread > 0 {
-			chanParts = append(chanParts, fmt.Sprintf("[%d] %s", b.Unread, b.Name))
+			fmt.Fprintf(&channelList, "[%d] %s", b.Unread, b.Name)
 		} else {
-			chanParts = append(chanParts, b.Name)
+			channelList.WriteString(b.Name)
 		}
 	}
 	channels := "No pinned channels"
-	if len(chanParts) > 0 {
-		channels = strings.Join(chanParts, "  ")
+	if len(snap.Buffers) > 0 {
+		channels = channelList.String()
 	}
 
 	var latestLines []string
