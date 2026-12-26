@@ -2,11 +2,37 @@ package notify
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"soju-evenhub/internal/ircclient"
 )
+
+func TestDetectEmptySnapshot(t *testing.T) {
+	for _, ids := range [][]string{nil, {}} {
+		items, seen, latest := Detect("alice", nil, ids)
+		if items != nil || seen != nil || !latest.IsZero() {
+			t.Fatalf("expected nil items, nil IDs and zero time, got %v, %v, %v", items, seen, latest)
+		}
+	}
+
+	for _, n := range []int{1, maxSeenIDs, maxSeenIDs + 1} {
+		ids := make([]string, n)
+		for i := range ids {
+			ids[i] = fmt.Sprint(i)
+		}
+		items, seen, latest := Detect("alice", []ircclient.ChatMessage{}, ids)
+		want := ids[max(0, n-maxSeenIDs):]
+		if items != nil || !latest.IsZero() || !slices.Equal(seen, want) {
+			t.Fatalf("unexpected empty snapshot result for %d IDs: %v, %v, %v", n, items, seen, latest)
+		}
+		seen[0] = "changed"
+		if want[0] == "changed" {
+			t.Fatalf("returned IDs alias input for %d IDs", n)
+		}
+	}
+}
 
 func TestDetectMentionsAndDMsAndDedup(t *testing.T) {
 	t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)

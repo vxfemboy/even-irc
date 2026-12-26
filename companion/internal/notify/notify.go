@@ -37,6 +37,10 @@ func trimSeen(seen []string) []string {
 
 // Detect identifies unread DMs and nick mentions from msgs, deduplicating against seenIDs.
 func Detect(nick string, msgs []ircclient.ChatMessage, seenIDs []string) ([]Item, []string, time.Time) {
+	if len(msgs) == 0 {
+		return nil, append([]string(nil), trimSeen(seenIDs)...), time.Time{}
+	}
+
 	seen := make(map[string]struct{}, len(seenIDs))
 	updatedSeen := append([]string(nil), seenIDs...)
 	for _, id := range seenIDs {
