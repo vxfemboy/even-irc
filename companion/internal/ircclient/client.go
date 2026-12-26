@@ -111,6 +111,11 @@ type Client interface {
 
 type WSClient struct{}
 
+func closeOnCancel(ctx context.Context, conn *websocket.Conn) func() bool {
+	// A context deadline alone does not interrupt a blocked read on early cancellation.
+	return context.AfterFunc(ctx, func() { conn.Close() })
+}
+
 func (c *WSClient) connectAndAuth(ctx context.Context, wsURL, username, password, nick string) (*websocket.Conn, error) {
 	validNick, err := validateConnArgs(wsURL, username, password, nick)
 	if err != nil {
@@ -123,6 +128,7 @@ func (c *WSClient) connectAndAuth(ctx context.Context, wsURL, username, password
 	if err != nil {
 		return nil, err
 	}
+	defer closeOnCancel(ctx, conn)()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetReadDeadline(deadline)
 		_ = conn.SetWriteDeadline(deadline)
@@ -242,6 +248,7 @@ func (c *WSClient) VerifyLogin(ctx context.Context, wsURL, username, password, n
 	if err != nil {
 		return err
 	}
+	defer closeOnCancel(ctx, conn)()
 	_ = conn.WriteMessage(websocket.TextMessage, []byte("QUIT :verified\r\n"))
 	return conn.Close()
 }
@@ -314,6 +321,7 @@ func (c *WSClient) FetchSnapshot(ctx context.Context, wsURL, username, password,
 	if err != nil {
 		return nil, err
 	}
+	defer closeOnCancel(ctx, conn)()
 	defer conn.Close()
 
 	if nick == "" {

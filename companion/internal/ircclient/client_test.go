@@ -77,6 +77,66 @@ func TestWSClientFetchSnapshot(t *testing.T) {
 	}
 }
 
+func TestWSClientCancelPendingRead(t *testing.T) {
+	for _, stage := range []string{"login", "history"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			release := make(chan struct{})
+			upgrader := websocket.Upgrader{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				for {
+					_, data, err := conn.ReadMessage()
+					if err != nil {
+						return
+					}
+					line := string(data)
+					if strings.HasPrefix(line, "USER ") && stage == "history" {
+						_ = conn.WriteMessage(websocket.TextMessage, []byte(":soju 001 alice :Welcome"))
+						continue
+					}
+					if strings.HasPrefix(line, "USER ") || strings.HasPrefix(line, "CHATHISTORY ") {
+						cancel()
+						<-release // Keep the peer open without sending a reply.
+						return
+					}
+				}
+			}))
+			defer srv.Close()
+			defer close(release)
+
+			url := "ws" + strings.TrimPrefix(srv.URL, "http")
+			done := make(chan error, 1)
+			go func() {
+				client := WSClient{}
+				if stage == "login" {
+					done <- client.VerifyLogin(ctx, url, "alice", "test", "alice")
+					return
+				}
+				_, err := client.FetchSnapshot(ctx, url, "alice", "test", "alice", []string{"#even"}, time.Time{})
+				done <- err
+			}()
+			<-ctx.Done()
+			if ctx.Err() != context.Canceled {
+				t.Fatal("peer did not reach the cancellation point")
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("cancelled call succeeded")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("client still waiting for a reply after cancellation")
+			}
+		})
+	}
+}
+
 func TestParseLineEdgeCases(t *testing.T) {
 	line := "@draft/reply=id\\:1\\s2\\\\3\\r\\n;flag :irc.example.com NOTICE * :server notice\r\n"
 	msg := ParseLine(line)
